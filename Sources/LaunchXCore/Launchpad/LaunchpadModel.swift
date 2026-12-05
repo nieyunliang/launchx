@@ -469,11 +469,19 @@ public final class LaunchpadModel {
 
     // MARK: - 启动
 
-    /// 启动应用（记录使用 + 清 NEW 徽章 + 收起面板）。
-    /// 启动失败时保留面板并提示，不记录使用、不重排、不收起。
+    /// 启动应用（立即收起面板；成功后记录使用 + 清 NEW 徽章）。
+    /// 收起不等 `openApplication` 的 completion——系统真正拉起应用可能耗时
+    /// 数百毫秒甚至更久（首次启动 / Gatekeeper 校验），等待会让点击显得迟滞。
+    /// 启动失败时面板已收起，用 Toast 提示，不记录使用、不重排。
     public func launch(appID: String) {
         guard let app = layout.apps[appID] else { return }
         lastLaunchError = nil
+        // 应用立即开始启动，同时让图标的按压关键帧先呈现一小段时间；
+        // 若在这里同步收起面板，AppCell 的点击弹簧会随视图一起消失。
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            self?.dismissPanel()
+        }
         let url = URL(fileURLWithPath: app.path)
         let appName = app.name
         let configuration = NSWorkspace.OpenConfiguration()
@@ -494,20 +502,28 @@ public final class LaunchpadModel {
         }
     }
 
-    /// 启动成功后的收尾：记录使用、按排序重排、收起面板。
+    /// 只收起面板、不启动任何应用（捏合会话收尾期间的误点防护用）。
+    public func dismissWithoutLaunch() {
+        dismissPanel()
+    }
+
+    /// 收起面板。必须经 onDismiss 走窗口控制器（真正执行 orderOut）；
+    /// 模型层 hide() 只复位 UI 状态不关窗口，会让面板残留全屏，
+    /// 且此后 Esc/空白点击等收起路径被 controller.hide() 的 guard 拦死。
+    private func dismissPanel() {
+        if let onDismiss {
+            onDismiss()
+        } else {
+            hide()
+        }
+    }
+
+    /// 启动成功后的收尾：记录使用、按排序重排（面板此时已收起）。
     private func finishLaunch(appID: String) {
         store.batchUpdates {
             store.recordLaunch(appID: appID)
             // 非「自定义」排序模式下保持网格与排序一致（如「最近使用」把刚启动的应用排到最前）
             store.applyActiveSort()
-        }
-        // 收起必须经 onDismiss 走窗口控制器（真正执行 orderOut）；
-        // 模型层 hide() 只复位 UI 状态不关窗口，会让面板残留全屏，
-        // 且此后 Esc/空白点击等收起路径被 controller.hide() 的 guard 拦死。
-        if let onDismiss {
-            onDismiss()
-        } else {
-            hide()
         }
     }
 
@@ -1097,7 +1113,7 @@ public final class LaunchpadModel {
         scanInFlight = true
         let sources = store.state.sources
         let capacity = density.capacity
-        Task.detached(priority: .userInitiated) { [weak self] in
+        Task.detached(priority: .utility) { [weak self] in
             // 扫描时保留既有 addedAt（NEW 只对真正的新应用亮）。
             // 用带诊断的版本：目录整体读不到（外置卷未挂载 / TCC 拒绝 / 安装器替换）时，
             // 该目录下的应用不能被当成「已卸载」——否则两次重扫就会永久丢掉排列。

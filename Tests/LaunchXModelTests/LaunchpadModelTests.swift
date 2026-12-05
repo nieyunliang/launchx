@@ -465,6 +465,27 @@ struct LaunchpadModelTests {
         #expect(store.state.layout.pages.count == 1)  // 不重排
     }
 
+    @Test func launchDismissesPanelImmediately() throws {
+        let dir = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LayoutStore(directory: dir)
+        let model = LaunchpadModel(store: store)
+        var app = makeApp("a", name: "MissingApp")
+        app.path = "/nonexistent/LaunchXMissing.app"
+        store.updateLayout { layout in
+            layout.apps["a"] = app
+            layout.pages = [PageRecord(items: [.app(id: "a")])]
+        }
+        var dismissCount = 0
+        model.onDismiss = { dismissCount += 1 }
+
+        model.launch(appID: "a")
+
+        // 不等 openApplication 的结果，点击当拍就收起面板（即时反馈）
+        #expect(dismissCount == 1)
+        ToastManager.shared.dismissAll()
+    }
+
     @Test func selectedDropKeepsVisualOrder() {
         let dir = tempDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }

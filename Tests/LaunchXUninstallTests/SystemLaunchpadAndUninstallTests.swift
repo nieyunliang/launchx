@@ -236,10 +236,16 @@ struct PreferencesEntryGuardTests {
         return url
     }
 
-    private func makePreferences() -> (LayoutStore, PreferencesModel) {
+    /// 注入「无触控板硬件」：入口判定不再依赖测试宿主机是否真有触控板（评审 S2）。
+    private func makePreferences(
+        gestureHardwareAvailable: Bool = false
+    ) -> (LayoutStore, PreferencesModel) {
         let dir = tempDirectory()
         let store = LayoutStore(directory: dir)
-        return (store, PreferencesModel(store: store))
+        return (
+            store,
+            PreferencesModel(store: store, gestureHardwareAvailable: { gestureHardwareAvailable })
+        )
     }
 
     @Test func blocksClosingMenuBarIconWhenItIsTheLastEntry() {

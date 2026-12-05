@@ -233,6 +233,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         gestureMonitor.onEvent = { [weak self] event in
             self?.launchpadController.handlePinchGesture(event)
         }
+        // 触控板热插拔 / 睡眠唤醒 / 启动失败后重算入口：手势入口消失且其它入口也没有时，
+        // 立刻把菜单栏图标补回来，避免用户当场失去所有唤醒方式（评审 S2）。
+        gestureMonitor.onTrackpadPresenceChanged = { [weak self] in
+            self?.setupStatusItem()
+        }
         newAppWatcher.onDirectoriesChanged = { [weak self] in
             self?.launchpadModel.rescan()
             self?.watchAppDirectories()
@@ -279,12 +284,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         // 此时强制保留菜单栏图标并提示（设置界面同时会阻止关闭最后一个入口）。
         var showMenuBar = store.state.settings.showMenuBarIcon
         if !showMenuBar {
-            let settings = store.state.settings
-            // 原始触点手势通道无需辅助功能权限即有效（权限仅影响系统双开抑制）。
-            let hasAlternativeEntry = settings.hotKey != .none
-                || TrackpadTouchMonitor.isEntryAvailable(enabled: settings.pinchGestureEnabled)
-                || settings.showDockIcon
-            if !hasAlternativeEntry {
+            // 入口判定与设置页守卫共用 EntryAvailability（评审 S3）：
+            // 手势只有硬件在位才算入口——桌面 Mac 没有触控板时，开关打开并不构成入口，
+            // 否则这里会误判「还有入口」，用户被锁在面板之外（评审 S2）。
+            let entries = EntryAvailability(
+                settings: store.state.settings,
+                gestureHardwareAvailable: TrackpadTouchMonitor.hasConnectedTrackpad
+            )
+            if !entries.hasAlternativeEntry(excluding: .menuBarIcon) {
                 showMenuBar = true
                 if !didWarnAboutLastEntryPoint {
                     didWarnAboutLastEntryPoint = true

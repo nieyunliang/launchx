@@ -23,6 +23,11 @@ struct PageScrollEvent {
 
 /// 面板层用到的虚拟键码（kVK_*）。
 enum KeyCode {
+    /// 搜索框 ⌘ 编辑快捷键（见 `SearchFieldKeyRouter`）。
+    static let ansiA: UInt16 = 0  // kVK_ANSI_A
+    static let ansiX: UInt16 = 7  // kVK_ANSI_X
+    static let ansiC: UInt16 = 8  // kVK_ANSI_C
+    static let ansiV: UInt16 = 9  // kVK_ANSI_V
     static let `return`: UInt16 = 36
     static let tab: UInt16 = 48
     static let escape: UInt16 = 53
@@ -287,6 +292,14 @@ enum SearchFieldKeyRouter {
         case activate
         /// 搜索词为空时按 Tab：退出搜索框、把键盘焦点交回网格。
         case focusGrid(shifted: Bool)
+        /// ⌘A：全选搜索框文本。
+        case selectAll
+        /// ⌘C：复制选中文本。
+        case copy
+        /// ⌘X：剪切选中文本。
+        case cut
+        /// ⌘V：粘贴。
+        case paste
     }
 
     static func action(
@@ -295,10 +308,23 @@ enum SearchFieldKeyRouter {
         searchQuery: String,
         hitCount: Int,
         selectedIndex: Int,
-        shiftPressed: Bool
+        shiftPressed: Bool,
+        commandPressed: Bool = false
     ) -> Action {
         // 输入法组字中：方向键用于选候选词、回车用于上屏，绝不拦截
         guard !hasMarkedText else { return .passThrough }
+        // ⌘A/C/X/V 来自 Edit 菜单项的 key equivalent；本应用是 LSUIElement 且没有
+        // 主菜单，命令键不会转成 selectAll:/copy:/cut:/paste: 发给 field editor，
+        // 因此在这里补发。⇧⌘C 之类的组合不是标准编辑命令，放行。
+        if commandPressed, !shiftPressed {
+            switch keyCode {
+            case KeyCode.ansiA: return .selectAll
+            case KeyCode.ansiC: return .copy
+            case KeyCode.ansiX: return .cut
+            case KeyCode.ansiV: return .paste
+            default: break
+            }
+        }
         switch keyCode {
         case KeyCode.upArrow:
             guard !searchQuery.isEmpty, hitCount > 0 else { return .passThrough }
@@ -709,6 +735,26 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
     /// 会话中途可反向（不抬手捏合后再张开）：视觉由「起点 + 有符号进度」驱动、
     /// 落位只看终帧方向，不冻结会话起始方向。
     private var pinchStartVisible: Bool?
+    /// 捏合收尾窗口终点（单调时钟）：0 = 没有进行中的捏合。见 `isPinchClickWindowOpen`。
+    private var pinchClickGuardUntil: TimeInterval = 0
+    /// 捏合收尾后多久内的图标点击按「误触」处理。系统启动台整段抬完才提交，我们的
+    /// 收尾手指也可能在落位动画期间滑到图标上——这段时间里的点击一律只收起面板。
+    static let pinchClickGuardDuration: TimeInterval = 0.3
+
+    /// 当前在用的面板控制器（AppDelegate 创建即登记，单实例）。
+    static weak var shared: LaunchpadWindowController?
+
+    /// 捏合收尾窗口是否仍然有效（AppCell 的点击认领读这里）。
+    static func isPinchClickWindowOpen() -> Bool {
+        guard let shared else { return false }
+        return GestureClock.now() < shared.pinchClickGuardUntil
+    }
+
+    /// 关掉收尾窗口（面板重新展开 / 交互复位时）。
+    private func endPinchClickWindow() {
+        pinchClickGuardUntil = 0
+    }
+
     /// 网格键盘焦点（P3-4）：与内容视图共享，方向键/Tab/Return 由控制器驱动。
     private let gridFocus = GridKeyboardFocus()
     private var pageIdleSettleWork: DispatchWorkItem?
@@ -732,11 +778,13 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
     public init(model: LaunchpadModel) {
         self.model = model
         super.init()
+        Self.shared = self
     }
 
     // MARK: - 显示 / 隐藏
 
     public func show() {
+        endPinchClickWindow()
         resetPinchInteraction()
         prepareForShowing()
         // 下一 runloop tick 再翻 isVisible：先让 SwiftUI 渲染出收起态（放大+透明），
@@ -922,6 +970,8 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
     /// 往零点方向快甩、或系统取消，回退到会话起点的可见性。
     private func settlePinchGesture(finalProgress: CGFloat?, velocity: CGFloat = 0, cancelled: Bool, animated: Bool = true) {
         guard let startVisible = pinchStartVisible else { return }
+        // 收尾窗口：落位后的一小段时间内，图标上的点击不启动应用（见 AppCell.handleTap）。
+        pinchClickGuardUntil = GestureClock.now() + Self.pinchClickGuardDuration
         let commit = Self.shouldCommitPinch(progress: finalProgress ?? 0, velocity: velocity, cancelled: cancelled)
         let targetVisible = commit ? (finalProgress ?? 0) > 0 : startVisible
         let update = {
@@ -961,6 +1011,7 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         pinchStartVisible = nil
         model.pinchTransitionProgress = nil
         model.isPinchInteracting = false
+        endPinchClickWindow()
     }
 
     // MARK: - 窗口构建
@@ -1016,16 +1067,28 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         searchFieldKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             // 只把 Sendable 的标量带进主线程闭包（NSEvent 不是 Sendable）
             let keyCode = event.keyCode
-            let shiftPressed = InteractionModifiers.normalized(event.modifierFlags).contains(.shift)
+            let modifiers = InteractionModifiers.normalized(event.modifierFlags)
+            let shiftPressed = modifiers.contains(.shift)
+            // ⌘ 且没有 ⌃/⌥：只认纯编辑快捷键，⌘⌃A 之类不抢
+            let commandPressed = modifiers.contains(.command)
+                && !modifiers.contains([.control, .option])
             let consumed = MainActor.assumeIsolated { [weak self] in
-                self?.handleSearchFieldKey(keyCode: keyCode, shiftPressed: shiftPressed) ?? false
+                self?.handleSearchFieldKey(
+                    keyCode: keyCode,
+                    shiftPressed: shiftPressed,
+                    commandPressed: commandPressed
+                ) ?? false
             }
             return consumed ? nil : event
         }
     }
 
     /// 返回 true 表示消费该按键（不再派发给 field editor）。
-    private func handleSearchFieldKey(keyCode: UInt16, shiftPressed: Bool) -> Bool {
+    private func handleSearchFieldKey(
+        keyCode: UInt16,
+        shiftPressed: Bool,
+        commandPressed: Bool
+    ) -> Bool {
         guard model.isVisible, !isHiding, let panel, panel.isKeyWindow else { return false }
         guard let fieldEditor = panel.firstResponder as? NSTextView,
               fieldEditor.isFieldEditor else { return false }
@@ -1040,11 +1103,24 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
             searchQuery: model.searchQuery,
             hitCount: model.searchHits.count,
             selectedIndex: model.searchSelectedIndex,
-            shiftPressed: shiftPressed
+            shiftPressed: shiftPressed,
+            commandPressed: commandPressed
         )
         switch action {
         case .passThrough:
             return false
+        case .selectAll:
+            fieldEditor.selectAll(nil)
+            return true
+        case .copy:
+            fieldEditor.copy(nil)
+            return true
+        case .cut:
+            fieldEditor.cut(nil)
+            return true
+        case .paste:
+            fieldEditor.paste(nil)
+            return true
         case let .moveSelection(index):
             model.searchSelectedIndex = index
             return true

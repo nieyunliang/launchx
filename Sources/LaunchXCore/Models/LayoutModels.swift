@@ -410,6 +410,19 @@ public struct GridDensity: Hashable, Codable, Sendable, CaseIterable, Identifiab
     /// 每页槽位容量。
     public var capacity: Int { columns * rows }
 
+    /// 一页的条目按行优先切行：每行至多 `columns` 项，末行可以是短行。
+    ///
+    /// 页容量（`capacity`）只是「一页最多放几项」的上限，**不是**每行宽度：
+    /// 列表每次重新载入（升级后、手动改 `store.json`、导入布局、改密度后用
+    /// 旧页数据恢复）都不会把条目从页首连续补满，中间页停在哪一行都有可能。
+    /// 行的排布只由本函数决定，网格视图与排版校正共用它，避免两边各切一次导致错位。
+    public func rows<Item>(from items: [Item]) -> [[Item]] {
+        guard columns > 0 else { return [] }
+        return stride(from: 0, to: items.count, by: columns).map {
+            Array(items[$0..<min($0 + columns, items.count)])
+        }
+    }
+
     /// 原版 8 档（顺序即设置界面展示顺序）。
     public static let allCases: [GridDensity] = [
         GridDensity(columns: 7, rows: 5),

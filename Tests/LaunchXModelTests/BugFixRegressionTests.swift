@@ -234,14 +234,15 @@ struct BugFixRegressionTests {
     // MARK: F4 搜索框聚焦后的键盘路由
 
     @Test func searchFieldArrowKeysMoveSelection() {
-        func action(_ key: UInt16, query: String = "c", hits: Int = 3, selected: Int = 0, marked: Bool = false, shift: Bool = false) -> SearchFieldKeyRouter.Action {
+        func action(_ key: UInt16, query: String = "c", hits: Int = 3, selected: Int = 0, marked: Bool = false, shift: Bool = false, command: Bool = false) -> SearchFieldKeyRouter.Action {
             SearchFieldKeyRouter.action(
                 keyCode: key,
                 hasMarkedText: marked,
                 searchQuery: query,
                 hitCount: hits,
                 selectedIndex: selected,
-                shiftPressed: shift
+                shiftPressed: shift,
+                commandPressed: command
             )
         }
         #expect(action(125) == .moveSelection(1))  // ↓
@@ -272,6 +273,49 @@ struct BugFixRegressionTests {
             hitCount: 2, selectedIndex: 0, shiftPressed: false
         )
         #expect(tabWithQuery == .passThrough)
+    }
+
+    @Test func searchFieldCommandASelectsAll() {
+        func action(key: UInt16 = 0, marked: Bool = false, command: Bool = true) -> SearchFieldKeyRouter.Action {
+            SearchFieldKeyRouter.action(
+                keyCode: key,
+                hasMarkedText: marked,
+                searchQuery: "asd",
+                hitCount: 2,
+                selectedIndex: 0,
+                shiftPressed: false,
+                commandPressed: command
+            )
+        }
+        // 无主菜单时 Edit 菜单的全选快捷键不存在：监听器按路由补发 selectAll
+        #expect(action() == .selectAll)
+        // 不带 ⌘ 的 A 是普通字符，交回 field editor 输入
+        #expect(action(command: false) == .passThrough)
+        // 输入法组字中不抢键（⌘A 由输入法自行处理）
+        #expect(action(marked: true) == .passThrough)
+        // 其他字母键不参与
+        #expect(action(key: 1) == .passThrough)  // S
+    }
+
+    @Test func searchFieldCommandClipboardShortcuts() {
+        func action(_ key: UInt16, shift: Bool = false, command: Bool = true) -> SearchFieldKeyRouter.Action {
+            SearchFieldKeyRouter.action(
+                keyCode: key,
+                hasMarkedText: false,
+                searchQuery: "asd",
+                hitCount: 0,
+                selectedIndex: 0,
+                shiftPressed: shift,
+                commandPressed: command
+            )
+        }
+        #expect(action(8) == .copy)   // ⌘C
+        #expect(action(7) == .cut)    // ⌘X
+        #expect(action(9) == .paste)  // ⌘V
+        // ⇧⌘C 等不是标准编辑命令，交回 field editor
+        #expect(action(8, shift: true) == .passThrough)
+        // 无 ⌘ 时字母键仍是普通输入
+        #expect(action(8, command: false) == .passThrough)
     }
 
     // MARK: F5 落点页 / 滚动模式当前页

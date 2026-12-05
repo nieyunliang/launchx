@@ -475,10 +475,14 @@ struct InputRegressionTests {
         #expect(recorded.count == 1)
     }
 
-    /// A15：手势入口有效性与开关一致（原始触点通道无需辅助功能权限）。
-    @Test func gestureEntryAvailabilityFollowsToggle() {
+    /// A15：手势入口 = 开关打开 **且** 硬件在位（原始触点通道无需辅助功能权限，但需要触控板）。
+    /// 判定与宿主机硬件解耦：无触控板时开关打开也不构成入口（评审 S2）。
+    @Test func gestureEntryAvailabilityFollowsToggleAndHardware() {
         #expect(!TrackpadTouchMonitor.isEntryAvailable(enabled: false))
-        #expect(TrackpadTouchMonitor.isEntryAvailable(enabled: true))
+        #expect(
+            TrackpadTouchMonitor.isEntryAvailable(enabled: true)
+                == TrackpadTouchMonitor.hasConnectedTrackpad
+        )
     }
 
     /// A4：子窗口层级必须高于全屏面板（statusBar），否则设置/整理/卸载窗会被完全盖住。

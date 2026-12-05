@@ -6,6 +6,10 @@ import SwiftUI
 struct AppsSettingsTab: View {
     @Environment(PreferencesModel.self) private var prefs
 
+    /// 设置窗本身：确认框以 **sheet** 附着在它上面（评审 S1）。
+    /// 模型不再同步 `runModal()`——那个弹窗会被抬到面板之上的设置窗盖住，且无法单测（评审 S5）。
+    @State private var hostWindow: NSWindow?
+
     var body: some View {
         Form {
             Section("应用来源") {
@@ -13,7 +17,16 @@ struct AppsSettingsTab: View {
                     HStack {
                         Toggle("", isOn: Binding(
                             get: { prefs.store.state.sources.first { $0.id == source.id }?.enabled ?? false },
-                            set: { enabled in prefs.setSourceEnabled(id: source.id, enabled: enabled) }
+                            set: { enabled in
+                                if enabled {
+                                    prefs.setSourceEnabled(id: source.id, enabled: true)
+                                } else if prefs.needsDisableConfirmation(for: source) {
+                                    // 会真的影响布局（或关掉最后一个来源）：先确认再落盘
+                                    requestConfirmation(.disableSource(source.id))
+                                } else {
+                                    prefs.setSourceEnabled(id: source.id, enabled: false)
+                                }
+                            }
                         ))
                             .toggleStyle(.switch)
                             .labelsHidden()
@@ -36,7 +49,7 @@ struct AppsSettingsTab: View {
                         // 内置「应用程序」是唯一默认来源，不提供删除入口
                         if prefs.canRemoveSource(source) {
                             Button {
-                                prefs.removeSource(id: source.id)
+                                requestConfirmation(.removeSource(source.id))
                             } label: {
                                 Image(systemName: "trash")
                             }
@@ -122,11 +135,22 @@ struct AppsSettingsTab: View {
 
             Section("布局") {
                 Button("恢复默认布局…", role: .destructive) {
-                    prefs.restoreDefaultLayout()
+                    requestConfirmation(.restoreLayout)
                 }
             }
         }
         .formStyle(.grouped)
+        .disabled(prefs.isReadOnly)
+        // 取宿主窗口：确认框必须以 sheet 形式附着在设置窗上（评审 S1）。
+        .background(WindowReader { hostWindow = $0 })
+    }
+
+    /// 请求确认后再执行（破坏性操作一律走这里）。
+    private func requestConfirmation(_ action: PreferencesModel.ConfirmationAction) {
+        ConfirmationSheet.present(prefs.confirmation(for: action), on: hostWindow) { confirmed in
+            guard confirmed else { return }
+            prefs.perform(action)
+        }
     }
 
     private func kindLabel(_ kind: SourceConfig.Kind) -> String {
@@ -188,6 +212,7 @@ struct InterfaceSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .disabled(prefs.isReadOnly)
     }
 
     private var gridDensityBinding: Binding<GridDensity> {

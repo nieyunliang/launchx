@@ -446,11 +446,8 @@ public enum SyncEngine {
     /// 应用路径是否落在本次扫描失败的目录下（前缀按目录边界匹配：
     /// `/Volumes/Extern` 命中 `/Volumes/Extern/App.app`，不命中 `/Volumes/Extern2/App.app`）。
     static func isUnderUnreadableDirectory(_ path: String, prefixes: [String]) -> Bool {
-        guard !path.isEmpty, !prefixes.isEmpty else { return false }
-        return prefixes.contains { prefix in
-            let root = prefix.hasSuffix("/") ? String(prefix.dropLast()) : prefix
-            guard !root.isEmpty else { return false }
-            return path == root || path.hasPrefix(root + "/")
-        }
+        // 目录边界语义收敛在 PathBoundary（设置页的来源影响统计复用同一实现），
+        // 顺带修掉「来源目录以 / 结尾」与「来源为根目录」两种拼前缀的错判。
+        PathBoundary.isInsideAny(path, directories: prefixes)
     }
 }

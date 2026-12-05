@@ -92,7 +92,7 @@ public final class LayoutStore {
     /// 只读模式的用户提示（非只读为 nil）：说明本次改动不会保存，并提供备份文件位置。
     public var futureVersionReadOnlyNotice: String? {
         guard isReadOnlyForFutureVersion else { return nil }
-        return "配置文件由更高版本的 LaunchX 写入（v\(state.version)），本次会话为只读：所有更改都不会保存。文件：\(storeFileURL.path)"
+        return "配置文件由更高版本的 LaunchX 写入（v\(state.version)），本次会话为只读（设置项已禁用）：所有更改都不会保存。文件：\(storeFileURL.path)"
     }
 
     public let storeFileURL: URL
@@ -247,7 +247,14 @@ public final class LayoutStore {
 
     /// 恢复默认布局：只重置「摆放结构」，保留应用注册表（隐藏状态 / 使用统计 / NEW 标记）、
     /// 设置与来源。可见应用按名称重新铺满页面，隐藏应用不回到网格。
+    ///
+    /// 只读会话（更高版本写入的 store.json）直接拒绝：如果先改内存再落盘失败，
+    /// 用户看到的是「布局被清空 + 提示成功」，重启才恢复（评审 S4）。
     public func resetLayout() {
+        guard !isReadOnlyForFutureVersion else {
+            Self.logger.notice("只读模式（更高版本的 store.json），跳过恢复默认布局")
+            return
+        }
         let settings = state.settings
         let sources = state.sources
         let apps = state.layout.apps

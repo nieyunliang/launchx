@@ -711,6 +711,29 @@ struct PinchTouchRecognizerTests {
         }
     }
 
+    /// 漫游：手搭板 / 单击造成的偶发 ≥4 触点，没过识别门就关闭 → 临时压制立刻撤销，
+    /// 不能把并发快捷键（截图 ⌥A 等）那一段捏合族载荷帧一并吞掉。
+    @Test func incidentalContactReleasesSuppressionWithoutRecognition() {
+        let monitor = TrackpadTouchMonitor()
+        TrackpadTouchMonitor.suppressor.reset()
+        // 时钟与 ingest 同源（GestureClock 单调时钟）：会话关闭/冷却都按它比较
+        var now = GestureClock.now()
+        // MT 线程见 ≥4 触点先临时武装（模拟真实线程顺序：先 note，再 ingest）
+        TrackpadTouchMonitor.suppressor.note(touchingCount: 4, now: now)
+        #expect(TrackpadTouchMonitor.suppressor.isActive(now: now), "4 触点临时武装")
+        // 四指落板后原样抬起，张开度没攒够 emitFloor：会话不过识别门就关闭。
+        // 落板帧真实形态：0 → 4 个触点（3 makeTouch + 1 touching），先 note 再 ingest；
+        // 随后的 touching 帧由识别器会话续期（会把这批触点转正，退出漫游窗口）。
+        TrackpadTouchMonitor.suppressor.note(touchingCount: 4, now: now)
+        monitor.ingestForTesting(crossFrame(ids: [1, 2, 3, 4], k: 1.0, state: 3), now: now)
+        now += 0.008
+        monitor.ingestForTesting(crossFrame(ids: [1, 2, 3, 4], k: 1.0, state: 5), now: now)
+        now += 0.008
+        monitor.ingestForTesting([], now: now)
+        #expect(!TrackpadTouchMonitor.suppressor.isActive(now: now), "漫游会话关闭后压制必须撤销")
+        TrackpadTouchMonitor.suppressor.reset()
+    }
+
     /// 真捏合：会话开启即抑制（含识别门前），抬手后保留尾部再过期。
     @Test func pinchSessionArmsSuppressionWithTail() {
         let monitor = TrackpadTouchMonitor()
@@ -765,15 +788,42 @@ struct PinchTouchRecognizerTests {
 
         var now: TimeInterval = 1000
         var vetoed = false
+        var vetoedAt: TimeInterval = 0
+        var onPad = false
         var activeBeforeVeto = 0
         for frame in frames {
+            // MT 线程真实顺序：先按本帧接触数 note，再跑识别器/否决。真捏合即使开头
+            // 被误否决，会话也在硬截止内补一次续期（arm 只压尾部，压整段到系统提交）。
+            TrackpadTouchMonitor.suppressor.note(
+                touchingCount: frame.filter { $0.state == 3 || $0.state == 4 }.count, now: now)
+            let alreadyVetoed = vetoed
             let outcome = monitor.ingestForTesting(frame, now: now)
             let active = TrackpadTouchMonitor.suppressor.isActive(now: now)
             if outcome.vetoed {
                 vetoed = true
-                #expect(!active, "否决当帧必须立即闭锁放行")
+                vetoedAt = now
+                onPad = outcome.vetoStillOnPad
+                if onPad {
+                    // 多拍前置接触这一路：否决当帧之后继续压住（系统提交前盖掉）
+                    #expect(active)
+                } else {
+                    #expect(!active, "搭板一路否决当帧即放开（不吞）")
+                }
+                if !alreadyVetoed, !outcome.vetoStillOnPad {
+                    // 搭板一路：本帧 note 的临时武装要让位给否决，闭锁当帧生效
+                    TrackpadTouchMonitor.suppressor.latchSwipe(now: now)
+                    #expect(!TrackpadTouchMonitor.suppressor.isActive(now: now),
+                            "搭板一路否决当帧立即闭锁放行")
+                }
             } else if vetoed {
-                #expect(!active, "闭锁后同批触点不得重新吞帧（t=\(now)）")
+                // 板上有多拍前置接触的那一路（真捏合被误判的高危形态）：接下来的
+                // 捏合族载荷继续压住，压到系统提交；搭板一路整段放行。
+                if onPad {
+                    #expect(active || now > vetoedAt + PinchTouchThresholds.swipeLatchWindow,
+                            "误否决后的真捏合必须被压住（t=\(now)）")
+                } else {
+                    #expect(!active, "闭锁后同批触点不得重新吞帧（t=\(now)）")
+                }
             } else if active {
                 activeBeforeVeto += 1
             }
@@ -782,13 +832,22 @@ struct PinchTouchRecognizerTests {
         #expect(vetoed, "拇指搭板滑动必须触发位移否决")
         #expect(activeBeforeVeto > 0, "否决前的候选期应有短暂抑制（吞掉误分类早期帧）")
 
-        // 触点撤离（MT 线程上报 0）解除闭锁；冷却过后新捏合会话恢复压制
+        // 触点撤离（抬手帧通常带几个 breakTouch 残留触点，按「≥4 → 0」接触集更替
+        // 解，不能要求先掉到 <3）；超过限时闭锁的窗口后再落新的一批，会话恢复压制。
         TrackpadTouchMonitor.suppressor.note(touchingCount: 0)
-        now += 0.3
+        now += PinchTouchThresholds.swipeLatchMaxHold + 0.05
+        TrackpadTouchMonitor.suppressor.note(touchingCount: 4, now: now)
         for k in stride(from: Float(3.0), through: Float(1.6), by: -0.1) {
+            // 新手已经落在板上：4 个 touching 触点
+            TrackpadTouchMonitor.suppressor.note(touchingCount: 4, now: now)
             monitor.ingestForTesting(crossFrame(ids: [1, 2, 3, 4], k: k), now: now)
-            #expect(TrackpadTouchMonitor.suppressor.isActive(now: now),
-                    "闭锁解除后的新捏合会话必须恢复抑制（k=\(k)）")
+            // 会话每一帧续期，本次捏合到系统提交前必须一直被压住；被否决掉的帧
+            // 由识别器在 applySuppression 里收紧窗口，不在这里续期
+            if k > 1.0 {
+                TrackpadTouchMonitor.suppressor.arm(now: now)
+                #expect(TrackpadTouchMonitor.suppressor.isActive(now: now),
+                        "闭锁解除后的新捏合会话必须恢复抑制（k=\(k)）")
+            }
             now += 0.008
         }
     }
@@ -838,18 +897,21 @@ struct PinchTouchRecognizerTests {
         suppressor.arm(now: 200.05)
         #expect(!suppressor.isActive(now: 200.05))
 
-        // ≥3 触点不解锁，触点撤离（<3）解锁
+        // 触点还在板上（<4 但没离开）不解锁；接触集更替（4 → 3 → 0）才解锁
+        suppressor.note(touchingCount: 4)
         suppressor.note(touchingCount: 3)
         #expect(!suppressor.isActive(now: 201))
+        // 抬手帧 4 → 3 → 0：接触集更替即解除闭锁（after 触点不足 4，不自动武装）
         suppressor.note(touchingCount: 0)
         suppressor.arm(now: 300)
         #expect(suppressor.isActive(now: 300))
 
-        // 确认真捏合推翻闭锁
+        // 确认真捏合推翻闭锁；尾窗用 confirmTail（系统整段抬完才提交启动台）
         suppressor.latchSwipe()
         #expect(!suppressor.isActive(now: 400))
         suppressor.confirmPinch(now: 400)
-        #expect(suppressor.isActive(now: 400 + step / 2))
+        #expect(suppressor.isActive(now: 400 + PinchTouchThresholds.confirmTail / 2))
+        #expect(!suppressor.isActive(now: 400 + PinchTouchThresholds.confirmTail + 0.01))
 
         // reset 清空
         suppressor.reset()
@@ -876,9 +938,78 @@ struct PinchTouchRecognizerTests {
         #expect(!suppressor.isActive())
 
         // 触点撤离解除闭锁后，新 ≥4 帧恢复武装
-        suppressor.note(touchingCount: 0)
-        suppressor.note(touchingCount: 4)
-        #expect(suppressor.isActive())
+        // 时钟留一点余量：断言里再取一次 isActive 的默认时钟会略晚于 after
+        let after = GestureClock.now() + 0.01
+        suppressor.note(touchingCount: 0, now: after)
+        suppressor.note(touchingCount: 4, now: after)
+        // 断言前先看一眼现场（避免在失败消息里求值 isActive 副作用带来的误读）
+        let armedNow = suppressor.isActive(now: after)
+        #expect(armedNow, "撤离闭锁后新 ≥4 触点帧应重新武装")
+    }
+
+    // MARK: 双开回归（2026-12-04 真机：LaunchX 与系统启动台同时展开）
+
+    /// 抬手帧带 3 个 breakTouch 残留触点（MT 真实形态）：接触集从 4 → 3 也要解除
+    /// 滑动闭锁。旧实现只认「<3」且闭锁先于 note 写入，一次误闭锁会留到 App 重启，
+    /// 此后每次真捏合系统启动台都跟着开。
+    @Test func latchReleasesOnFourToThreeTransition() {
+        let suppressor = GestureSuppressor()
+        suppressor.reset()
+        suppressor.note(touchingCount: 4, now: 100)
+        suppressor.latchSwipe(now: 100)
+        #expect(!suppressor.isActive(now: 100))
+        // 抬手帧：4 → 3 个残留触点
+        suppressor.note(touchingCount: 3, now: 100.05)
+        suppressor.arm(now: 100.06)
+        #expect(suppressor.isActive(now: 100.06), "4 → 3 的接触集更替必须解除闭锁")
+    }
+
+    /// 多指活动里走了一段才被否决（板上仍按着 ≥4 指、系统侧指纹已铺开）：这批触点
+    /// 接下来 `swipeLatchWindow` 内的捏合族载荷全部压住（误判的真捏合在系统提交前
+    /// 就被盖掉），并且每帧会话续期不能把窗口越顺延越长（硬截止）。
+    @Test func onPadVetoClampsForWindowThenReleases() {
+        let suppressor = GestureSuppressor()
+        suppressor.reset()
+        suppressor.latchSwipe(stillOnPad: true, now: 100)
+        #expect(suppressor.isActive(now: 100.05), "多拍前置接触的否决：之后这一小段压住系统")
+        // 每帧都续期（真捏合会话在跑）：窗口被钳到截止
+        var t = 100.1
+        while t < 100 + PinchTouchThresholds.swipeLatchWindow {
+            suppressor.arm(now: t)
+            #expect(suppressor.isActive(now: t))
+            t += 0.05
+        }
+        let hold = PinchTouchThresholds.swipeLatchMaxHold
+        #expect(suppressor.isActive(now: 100 + PinchTouchThresholds.swipeLatchWindow + 0.05),
+                "未续期时窗口本身也吞到 swipeLatchWindow")
+        #expect(!suppressor.isActive(now: 100 + hold), "硬截止到了就撤销（不靠逐帧续期）")
+
+        // 搭板按快捷键那一路（刚凑齐就否决）：无截止，整段闭锁
+        suppressor.reset()
+        suppressor.latchSwipe(stillOnPad: false, now: 200)
+        #expect(!suppressor.isActive(now: 5000), "无硬截止的搭板闭锁不会自己过期")
+        suppressor.arm(now: 210)
+        #expect(!suppressor.isActive(now: 210))
+    }
+
+    /// 识别器把「否决当刻板上 ≥4 指」带给抑制层。
+    @Test func vetoReportsWhenContactsStillOnPad() {
+        let recognizer = PinchTouchRecognizer()
+        func frame(dx: Float) -> [TouchSample] {
+            [touch(1, 4, 0.45, 0.38),
+             touch(2, 4, 0.40 + dx, 0.50), touch(3, 4, 0.50 + dx, 0.50), touch(4, 4, 0.60 + dx, 0.50)]
+        }
+        var now: TimeInterval = 1000
+        var sawVeto = false
+        for i in 0...40 {
+            let outcome = recognizer.ingest(frame(dx: Float(i) * 0.005), now: now)
+            if outcome.vetoed {
+                sawVeto = true
+                #expect(outcome.vetoStillOnPad)
+            }
+            now += 0.008
+        }
+        #expect(sawVeto)
     }
 
     /// 空闲帧过滤决策：仅多触活动（≥2）或触点数下降帧运行识别器。

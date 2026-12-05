@@ -76,6 +76,9 @@ struct IngestOutcome {
     var sessionActive = false
     /// 本帧发生位移否决（判定为滑动）——抑制据此立即闭锁放行。
     var vetoed = false
+    /// 否决当刻板上仍压着 ≥minContacts 个触点：契约成立（指纹已铺开，多半是
+    /// 多指活动里被误判的真捏合），闭锁要有硬截止（见 GestureSuppressor.latchSwipe）。
+    var vetoStillOnPad = false
     /// 本帧会话过识别门开始投递（确认真捏合）——推翻滑动闭锁。
     var pinchConfirmed = false
 }
@@ -112,6 +115,17 @@ enum PinchTouchThresholds {
     static let releaseTrim: TimeInterval = 0.024
     /// 松手速度估计窗口（≈6 帧最小二乘斜率，截止到终值所取样本，不含去尾剔除的回落帧）。
     static let velocityWindow: TimeInterval = 0.048
+    /// 捏合确认后的压制尾窗（`GestureSuppressor.confirmPinch`）：确认真捏合的那一刻
+    /// 就盖住「系统侧还要等指尖全部撤离才提交启动台」的那一段。
+    /// 系统启动台手势不跟手、整段抬完才一次性弹出：会话期间吞帧都赶在指尖离开
+    /// 触控板之前，`suppressTail`（0.10s）只覆盖终帧附近——慢速捏合手指还压在板上
+    /// 慢慢松开、或抬完停半拍，系统照样会开（本机 2026-12-04 双开截图实锤）。
+    static let confirmTail: TimeInterval = 0.60
+    /// 多指活动里被否决（`latchSwipe(stillOnPad: true)`）后压住系统捏合族载荷的时长：
+    /// 系统启动台整段抬完才提交，这一批如果其实是真捏合，它的加载帧都要在这里盖掉。
+    static let swipeLatchWindow: TimeInterval = 0.60
+    /// 同一路闭锁的上限：到点无论触点还在不在都撤销，免得一次误判把系统手势长期关掉。
+    static let swipeLatchMaxHold: TimeInterval = 0.9
     /// 快甩提交：松手速度 ≥ 此值（进度/秒）、方向背离零点、进度 ≥ flingMinProgress
     /// 即按速度方向提交。真机 trace：慢速跟手松手时 0~2.5/s，快速捏合 4.5~9.4/s；
     /// 未过半的快捏（0.35~0.47）全部 ≥ 5.3/s。取 3.0 留出余量。
@@ -321,11 +335,14 @@ final class PinchTouchRecognizer: @unchecked Sendable {
         let ratio = evidence / max(maxFingerMove, 0.0001)
         if maxFingerMove > PinchTouchThresholds.movementFloor, ratio < PinchTouchThresholds.vetoRatio {
             outcome.vetoed = true
+            // 板上触点够多 = 多指活动已经走了一段（不是「搭板按快捷键」那种刚凑齐就否决）
+            let onPad = touching.count >= PinchTouchThresholds.minContacts
+            outcome.vetoStillOnPad = onPad
             // 诊断「捏了没反应」的首要线索：否决当帧的位移 / 张开度 / 比值。
             if TrackpadTouchMonitor.traceEnabled {
                 TrackpadTouchMonitor.trace(String(
-                    format: "SESSION-VETO emitting=%d move=%.3f delta=%.3f peak=%.3f ratio=%.2f",
-                    sessionEmitting ? 1 : 0, Double(maxFingerMove), Double(spreadDelta), Double(peakAbsDelta), Double(ratio)
+                    format: "SESSION-VETO emitting=%d move=%.3f delta=%.3f peak=%.3f ratio=%.2f onPad=%d",
+                    sessionEmitting ? 1 : 0, Double(maxFingerMove), Double(spreadDelta), Double(peakAbsDelta), Double(ratio), onPad ? 1 : 0
                 ))
             }
             if sessionEmitting {
@@ -358,6 +375,11 @@ final class PinchTouchRecognizer: @unchecked Sendable {
     }
 
     private func closeSession(now: TimeInterval) {
+        // 没过识别门就关的会话 = 手指落板 / 单击这类偶发触点集（漫游），
+        // 不是捏合：立刻撤掉按触点数额外开的临时压制，别吞掉并发的截图快捷键。
+        if !sessionEmitting {
+            TrackpadTouchMonitor.suppressor.noteSessionClosedBeforeRecognition()
+        }
         sessionActive = false
         sessionEmitting = false
         lastProgress = 0
@@ -546,14 +568,26 @@ final class PinchEventMailbox: @unchecked Sendable {
 /// - 位移否决（判定为滑动）当帧立即闭锁放行：macOS 27.2 把三指滑动同样分类成
 ///   捏合族 type 30，Dock 切空间/切窗口消费的正是这些载荷帧——若按触点数一律
 ///   吞帧，三指滑动切窗口整体失效（2026-11-21 真机日志实锤后改为会话驱动）；
-/// - 闭锁在触点跌破 3（基本抬手）或同批触点过识别门（确认真捏合）时解除。
+/// - 闭锁在触点跌破 3（基本抬手）或同批触点过识别门（确认真捏合）时解除；
+/// - `incidental`（漫游）：临时武装期间会话在过识别门之前就关闭（触点消失 / 冷却 /
+///   被位移否决）——只有「手指落在板上 / 单击」这类偶发 ≥4 触点的触点集，不是捏合。
+///   真实捏合的会话会走到过识别门，关闭原因落在 emit / veto，不会误判成漫游。
+///
+/// 为什么需要漫游：微信截图（⌥A）、截图工具等快捷键是「左手掌根/拇指搭在触控板上
+/// 按 ⌥A」的典型用法。搭板瞬间 `touchingCount >= 4` 就会武装，macOS 27.2 又把
+/// 手部起落的触点集分类成捏合族 type 30——武装窗口内的这批帧会被整段吞掉，
+/// 本机并发的截图快捷键随之偶发失败（此前只靠 0.10s 尾部窗口兜，仍会漏）。
 final class GestureSuppressor: @unchecked Sendable {
     private let lock = NSLock()
     private var armedUntil: TimeInterval = 0
     private var swipeLatched = false
+    /// 本次武装是 MT 线程按触点数临时开的（而非识别器真实会话逐帧续期）。
+    private var armedIncidentally = false
+    /// 漫游窗口的硬截止（见 `isActive`）：漫游窗口不允许被每帧触点数无限续期。
+    private var incidentalExpiry: TimeInterval = 0
 
     /// 捏合会话存活：识别器逐帧续期；会话终止后靠本时间戳自然过期出尾部窗口。
-    /// 滑动闭锁期间为空操作（保证闭锁后同批触点不再重新吞帧）。
+    /// 整段闭锁期间为空操作（保证闭锁后同批触点不再重新吞帧）。
     func arm(now: TimeInterval = GestureClock.now()) {
         lock.lock()
         defer { lock.unlock() }
@@ -562,45 +596,166 @@ final class GestureSuppressor: @unchecked Sendable {
 
     /// 已持锁的续期（note 在 MT 线程持锁调用，避免重入死锁）。
     private func armLocked(now: TimeInterval) {
-        guard !swipeLatched else { return }
+        // 整段闭锁（搭板一路）期间续期为空操作；限时闭锁（被否决后压住系统的那一段）
+        // 照常续期，截止由 isActive 钳住。
+        guard !swipeLatched || swipeLatchExpiry > 0 else { return }
         armedUntil = now + PinchTouchThresholds.suppressTail
+        // 识别器会话续期会把这批触点转正（不再是「只按触点数的临时武装」）：
+        // 否则漫游硬截止（首次武装 + 0.10s）会在会话还在跑时把窗口清空。
+        // 记下「本次转正」：会话没过识别门就关（漫游）时只撤这一段的续期，
+        // 不撤之前按触点数的临时武装（见 noteSessionClosedBeforeRecognition）。
+        let wereIncidental = armedIncidentally
+        armedIncidentally = false
+        incidentalExpiry = 0
+        if wereIncidental {
+            sessionRenewUntil = now + PinchTouchThresholds.suppressTail
+        }
+    }
+
+    /// 会话在识别门之前关闭（`closeSession` 调用）：若本次武装只是触点集偶发
+    /// ≥4（漫游），立刻解除压制；真实会话（已过识别门）保持既有尾部窗口。
+    func noteSessionClosedBeforeRecognition(now: TimeInterval = GestureClock.now()) {
+        lock.lock()
+        defer { lock.unlock() }
+        if armedIncidentally {
+            armedIncidentally = false
+            armedUntil = 0
+            incidentalExpiry = 0
+            sessionRenewUntil = 0
+            return
+        }
+        // 会话续期过（转正过）但没过识别门就关：撤掉这一段续期，回到临时武装的
+        // 硬截止锚点（若仍在窗口内，会继续压到那个截止，不影响格外的按键）。
+        if now < sessionRenewUntil {
+            armedUntil = min(armedUntil, incidentalExpiry)
+            sessionRenewUntil = 0
+        }
     }
 
     /// 位移否决：本批触点判定为滑动，闭锁吞帧直至触点撤离或转为真捏合。
-    func latchSwipe() {
+    ///
+    /// `stillOnPad`：否决发生的那一刻触控板上还压着 ≥minContacts 个触点（会话已经在
+    /// 多指活动里走了一段、指纹已经铺在板上被系统认到）。真捏合的开头经常被误判成
+    /// 滑动（放开前的三指滑、起手带着平移分量都满足「跨度不变、每指大位移」的几何），
+    /// 一旦闭锁，这批触点后面怎么动都不会再压制系统启动台——用户感知就是「这一捏
+    /// 系统启动台开了」。这一路必须限时收起；搭板按快捷键的那一路（触点刚凑齐就
+    /// 否决，系统侧还没认到多指）保持整段闭锁，⌥A 截图不受影响。
+    ///
+    /// 限时这一路否决当帧仍放开（滑动载荷原样送达），并顺带开 `swipeLatchWindow`
+    /// 时长的吞帧窗：误判的真捏合在这里就被压住，系统整段抬完提交时被盖掉；
+    /// 真滑动的载荷早已送达，多吞这一小段没有影响。
+    /// 返回覆盖原 `armedUntil` 之后的闭锁截止（无闭锁返回 0）。
+    @discardableResult
+    func latchSwipe(stillOnPad: Bool = false, now: TimeInterval = GestureClock.now()) -> TimeInterval {
         lock.lock()
         defer { lock.unlock() }
+        if stillOnPad, !swipeLatched {
+            // 之后每帧会话续期（arm）最多顺延到截止（见 isActive），不会突破上限。
+            armedUntil = max(armedUntil, now + PinchTouchThresholds.swipeLatchWindow)
+            swipeLatchExpiry = now + PinchTouchThresholds.swipeLatchMaxHold
+            return swipeLatchExpiry
+        } else if stillOnPad {
+            return swipeLatchExpiry  // 已在闭锁：保留最早那个截止
+        }
         swipeLatched = true
         armedUntil = 0
+        swipeLatchExpiry = 0
+        return 0
     }
 
     /// 同批触点过识别门（确认真捏合）：推翻滑动闭锁，恢复压制。
+    /// 尾窗用 `confirmTail`：系统启动台整段抬完才提交，真正捏合时多压一会儿。
     func confirmPinch(now: TimeInterval = GestureClock.now()) {
         lock.lock()
         defer { lock.unlock() }
         swipeLatched = false
-        armedUntil = now + PinchTouchThresholds.suppressTail
+        swipeLatchExpiry = 0
+        armedUntil = now + PinchTouchThresholds.confirmTail
+        armedIncidentally = false
+        incidentalExpiry = 0
     }
+
+    /// 上一帧的接触数（`note` 检测接触集消失用）。
+    private var lastTouchingCount = 0
+    /// `latchSwipe(stillOnPad: true)` 的闭锁截止（<= 0 表示不设截止，见该方法注释）。
+    private var swipeLatchExpiry: TimeInterval = 0
+    /// 最近一次「识别器会话续期转正」的窗口终点（会话没过识别门就关时用来回收，<= 0 = 无）。
+    private var sessionRenewUntil: TimeInterval = 0
 
     /// MT 线程每帧上报接触数：
     /// - ≥4 触点：临时武装抑制（抢在主线程会话开启前压制真捏合最早帧；
     ///   三指滑动只有 3 触点，永不触发）；
-    /// - <3 触点：解除滑动闭锁（触点撤离）。
+    /// - 接触集消失（上一帧 ≥4 → 本帧 <4）：滑动闭锁解除（真捏合的滑移闭锁同时
+    ///   按 `swipeLatchMaxHold` 到点解除，见 `isActive`）。
+    ///
+    /// 回归（2026-12-04 真机双开）：旧实现按「本帧 <3 触点」解闭锁。闭锁是先写
+    /// `swipeLatched`、**再** `note` 的，而 MT 的抬手帧里还有 3 个 breakTouch 触点、
+    /// 零触点帧又常常停发，于是「上一帧 ≥4 → 本帧 <3」这个更替一次都不会发生：
+    /// 一次误闭锁（真捏合开头被当滑动）会一直留到 App 重启——系统启动台每一捏都开，
+    /// 正是这次的双开。现在只看「≥4 → <4」的接触集更替，抬手帧带几个残留触点都解得掉。
     func note(touchingCount: Int, now: TimeInterval = GestureClock.now()) {
         lock.lock()
         defer { lock.unlock() }
+        defer { lastTouchingCount = touchingCount }
+        if touchingCount >= PinchTouchThresholds.minContacts {
+            // 限时闭锁里夹着一批新落指：不重开漫游武装（否则新手的硬截止会
+            // 把「上一批 + 这一批」的吞帧窗口合起来算，窗口被拉长）——续期放在
+            // 下面统一做，这里只处理漫游锚点。
+            guard !(swipeLatched && swipeLatchExpiry > 0) else { return }
+            let wasIncidental = armedIncidentally
+            armLocked(now: now)
+            // 只按触点数的临时武装标记为漫游：真捏合过识别门（confirmPinch）才转正。
+            armedIncidentally = true
+            // 硬截止只在一次连续搭板的起点锚定，之后手指仍在也不再顺延。
+            if !wasIncidental { incidentalExpiry = now + PinchTouchThresholds.suppressTail }
+        } else if lastTouchingCount >= PinchTouchThresholds.minContacts, swipeLatched {
+            // 接触集撤离（≥4 → <4）只解除「整段闭锁」的那一路；限时闭锁
+            // （swipeLatchExpiry > 0）照旧走到截止，保证这批触点的载荷整段被压住。
+            if swipeLatchExpiry <= 0 {
+                swipeLatched = false
+            }
+        }
+        // 以下只是「这一帧还压着 ≥minContacts 个触点」：任何能走到这里的 ≥4 帧
+        // 都要续期。上一轮停在限时闭锁里也不能直接返回——那会让换手后的新手
+        // （以及它前面的临时武装/漫游标记）全部失效。
         if touchingCount >= PinchTouchThresholds.minContacts {
             armLocked(now: now)
-        } else if touchingCount < 3, swipeLatched {
-            swipeLatched = false
         }
     }
 
     /// 是否处于吞帧窗口。
+    ///
+    /// 漫游窗口（触点集偶发 ≥4、尚未确认真捏合）从首次武装起最多保留
+    /// 0.10s（`suppressTail`）：识别器会话开启时，同一批触点会按触帧把窗口
+    /// 续到「最后一个触帧 + 0.10s」。手搭板/松开往往持续半秒以上，若按触帧
+    /// 无限续期，整段搭板期间并发的截图快捷键（⌥A）载荷帧都会被吞掉。
     func isActive(now: TimeInterval = GestureClock.now()) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        if swipeLatched, swipeLatchExpiry > 0 {
+            if now >= swipeLatchExpiry {
+                // 兜底撤销：之后照常放行（免得误判把系统手势长期关掉）。
+                swipeLatched = false
+                swipeLatchExpiry = 0
+            } else if now < swipeLatchExpiry - PinchTouchThresholds.swipeLatchWindow {
+                // 窗口已经吞到 clamp 远处（被 arm 顺延过）：只允许顺延到截止。
+                armedUntil = min(armedUntil, swipeLatchExpiry)
+            }
+        }
+        if armedIncidentally, now > incidentalExpiry {
+            armedIncidentally = false
+            armedUntil = 0
+            incidentalExpiry = 0
+        }
         return !swipeLatched && now <= armedUntil
+    }
+
+    /// 清掉漫游标记（真会话过识别门后调用，见 ingest 的 pinchConfirmed 分支；
+    /// 识别器侧另有 `confirmPinch` 直接转正，这里作为兜底）。
+    func endIncidentalArm() {
+        lock.lock()
+        defer { lock.unlock() }
+        armedIncidentally = false
     }
 
     /// 测试辅助：清空全部状态。
@@ -609,6 +764,11 @@ final class GestureSuppressor: @unchecked Sendable {
         defer { lock.unlock() }
         armedUntil = 0
         swipeLatched = false
+        swipeLatchExpiry = 0
+        armedIncidentally = false
+        incidentalExpiry = 0
+        sessionRenewUntil = 0
+        lastTouchingCount = 0
     }
 }
 
@@ -736,7 +896,29 @@ public final class TrackpadTouchMonitor {
 
     public var onEvent: ((PinchGestureEvent) -> Void)?
 
+    /// 触控板在位状态变化（启动失败 / 热插拔 / 睡眠唤醒后重启）时回调。
+    /// AppDelegate 据此重跑入口保底：外接板被拔掉后手势入口可能消失，若此时没有别的
+    /// 入口，必须立刻把菜单栏图标补回来，否则用户当场就失去所有唤醒方式（评审 S2）。
+    public var onTrackpadPresenceChanged: (() -> Void)?
+
     nonisolated private static let logger = Logger(subsystem: "dev.yunliang.launchx", category: "TouchMonitor")
+
+    /// 最近一次设备枚举是否找到并成功启动了可用触控板（主线程写、nonisolated 读）。
+    nonisolated private static let connectedTrackpadRef = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+    /// 手势通道是否具备硬件条件：`pinchGestureEnabled == true` 只说明用户打开了开关，
+    /// 不代表这台机器有触控板（桌面 Mac 外接板未连接时同样不可用）。
+    ///
+    /// 口径是「设备已枚举且 MTDeviceStart 成功」，不是「此刻手指落在板上」：
+    /// 合盖接外屏这类场景仍可能被算作入口。作为入口保底它已经足够保守——
+    /// 真正的风险（完全没有触控板）不会漏判；这里宁可少拦一次，也不要在正常笔记本上误拦。
+    nonisolated public static var hasConnectedTrackpad: Bool {
+        connectedTrackpadRef.withLock { $0 }
+    }
+
+    nonisolated private static func setConnectedTrackpad(_ present: Bool) {
+        connectedTrackpadRef.withLock { $0 = present }
+    }
 
     /// MT 回调线程在主线程 drain 时读取；startDevice 前设置、stopDevice 后置空。
     nonisolated(unsafe) private static var activeMonitor: TrackpadTouchMonitor?
@@ -768,6 +950,8 @@ public final class TrackpadTouchMonitor {
     private var wakeObservers: [any NSObjectProtocol] = []
 
     public private(set) var isEnabled: Bool = false
+    /// 上一次对外发布的触控板在位状态（用于只在变化时回调）。
+    private var observedTrackpadPresence = false
 
     // MARK: 实况追踪（LAUNCHX_TOUCH_TRACE=1 启用，/tmp/launchx-touch-trace.log）
 
@@ -808,16 +992,30 @@ public final class TrackpadTouchMonitor {
             removeWakeObservers()
             removeHotPlugWatch()
         }
+        publishTrackpadPresenceIfChanged()
     }
 
     public func restart() {
         stop()
-        guard isEnabled else { return }
-        startDevice()
-        startSuppressorTap()
-        observePermissionChange()
-        observeSystemWake()
-        observeDeviceHotPlug()
+        if isEnabled {
+            startDevice()
+            startSuppressorTap()
+            observePermissionChange()
+            observeSystemWake()
+            observeDeviceHotPlug()
+        }
+        // 设备集变化（热插拔 / 唤醒 / 启动失败）统一在这里对外发布一次；
+        // startDevice/stopDevice 内部的中间态不触发回调，避免重启途中出现
+        // 「入口瞬间消失又回来」的假告警。
+        publishTrackpadPresenceIfChanged()
+    }
+
+    /// 对外发布触控板在位状态（只在变化时回调一次）。
+    private func publishTrackpadPresenceIfChanged() {
+        let present = Self.hasConnectedTrackpad
+        guard present != observedTrackpadPresence else { return }
+        observedTrackpadPresence = present
+        onTrackpadPresenceChanged?()
     }
 
     public func stop() {
@@ -951,9 +1149,11 @@ public final class TrackpadTouchMonitor {
         AXIsProcessTrusted()
     }
 
-    /// 手势开关打开时是否为有效唤起入口：原始触点通道无需任何权限。
+    /// 手势开关打开时是否为有效唤起入口：原始触点通道无需任何权限，但需要**硬件在位**。
+    /// 无触控板的机器（桌面 Mac / 外接板未连接）即使开关打开也不构成入口，
+    /// 否则入口保底会误判，用户关掉菜单栏图标后就再也打不开面板（评审 S2）。
     nonisolated public static func isEntryAvailable(enabled: Bool) -> Bool {
-        enabled
+        enabled && hasConnectedTrackpad
     }
 
     /// Magic Mouse 的设备族 ID（本机探针 2026-11-23：Magic Mouse 2 = 112；
@@ -979,7 +1179,10 @@ public final class TrackpadTouchMonitor {
     }
 
     private func startDevice() {
-        guard let bridge = MultitouchBridge.load(logger: Self.logger) else { return }
+        guard let bridge = MultitouchBridge.load(logger: Self.logger) else {
+            Self.setConnectedTrackpad(false)
+            return
+        }
         // 多设备（O10）：MTDeviceCreateList 枚举全部 MT 设备（内建板 + 外接 Magic
         // Trackpad，也包括 Magic Mouse——按 isTrackpad 过滤掉），每设备独立
         // pipeline；符号缺失时退化为仅默认设备。
@@ -1006,15 +1209,18 @@ public final class TrackpadTouchMonitor {
             }
             if candidates.isEmpty {
                 Self.logger.info("未发现触控板（MTDeviceCreateList 过滤后为空），手势入口不可用")
+                Self.setConnectedTrackpad(false)
                 return
             }
         } else {
             guard bridge.isAvailable() else {
                 Self.logger.warning("本机无内置触控板（MTDeviceIsAvailable=false），手势入口不可用")
+                Self.setConnectedTrackpad(false)
                 return
             }
             guard let device = bridge.createDefault() else {
                 Self.logger.warning("MTDeviceCreateDefault 失败，手势入口不可用")
+                Self.setConnectedTrackpad(false)
                 return
             }
             candidates = [device]  // Create 规则：已是本对象的 +1
@@ -1047,9 +1253,12 @@ public final class TrackpadTouchMonitor {
         guard !started.isEmpty else {
             Self.activeMonitor = nil
             Self.pipelinesRef.withLock { $0 = [:] }
+            Self.setConnectedTrackpad(false)
             return
         }
         self.devices = started
+        // 至少一台触控板真的跑起来了，手势才具备成为入口的硬件条件。
+        Self.setConnectedTrackpad(true)
         Self.logger.info("原始触点识别器已启动（\(started.count) 台触控板，CreateList/CreateDefault）")
         Self.trace("DEVICE-STARTED n=\(started.count)")
     }
@@ -1083,6 +1292,7 @@ public final class TrackpadTouchMonitor {
         self.devices = []
         Self.activeMonitor = nil
         Self.pipelinesRef.withLock { $0 = [:] }
+        Self.setConnectedTrackpad(false)
         Self.trace("DEVICE-STOPPED")
     }
 
@@ -1151,10 +1361,14 @@ public final class TrackpadTouchMonitor {
     /// （压系统启动台），会话存活期间逐帧续期。
     nonisolated private static func applySuppression(_ outcome: IngestOutcome, now: TimeInterval) {
         if outcome.vetoed {
-            suppressor.latchSwipe()
-            trace("LATCH-SWIPE")
+            // 多指活动里走了多拍才被否决（板上仍按着 ≥4 指，指纹已被系统认到）：
+            // 否决当帧放开滑动载荷，但这一批触点接下来 `swipeLatchWindow` 内的
+            // 捏合族载荷全部压住——如果是误判的真捏合，系统整段抬完提交时已被盖掉。
+            let deadline = suppressor.latchSwipe(stillOnPad: outcome.vetoStillOnPad, now: now)
+            trace("LATCH-SWIPE onPad=\(outcome.vetoStillOnPad ? 1 : 0) until=\(String(format: "%.3f", deadline))")
         } else if outcome.pinchConfirmed {
             suppressor.confirmPinch(now: now)
+            suppressor.endIncidentalArm()
             trace("CONFIRM-PINCH")
         }
         if outcome.sessionActive {
@@ -1260,9 +1474,11 @@ public final class TrackpadTouchMonitor {
             }
             return Unmanaged.passUnretained(event)
         }
-        if type.rawValue == 30, suppressor.isActive() {
-            trace("SUPPRESS type=30")
-            return nil
+        if type.rawValue == 30 {
+            // 双开诊断：吞 / 放两侧都记录（什么窗口里放行了，一眼可查）。
+            let active = suppressor.isActive()
+            trace("\(active ? "SUPPRESS" : "PASS") type=30")
+            if active { return nil }
         }
         return Unmanaged.passUnretained(event)
     }

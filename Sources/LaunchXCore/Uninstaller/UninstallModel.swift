@@ -128,6 +128,11 @@ public final class UninstallModel {
         public let failures: [RemovalFailure]
         /// 本次真正移入废纸篓的位置（应用 + 关联文件），供「在废纸篓中显示」。
         public let trashLocations: [URL]
+        /// LaunchServices 注销结果（应用本体移走后执行）。
+        ///
+        /// 不注销会把「已删除的 bundle」继续留在 Finder 的应用查找表里，
+        /// 表现为卸载后仍看到一个空白文档图标的残留应用。
+        public let launchServices: LaunchServicesCleaner.Outcome?
 
         public var appConclusionText: String {
             if appMoved {
@@ -255,6 +260,8 @@ public final class UninstallModel {
     private let runningAppQuitHandler: RunningAppQuitHandler
     /// 应用运行状态探测（测试可注入；生产走 NSRunningApplication）。
     private let isRunningCheck: (String?) -> Bool
+    /// LaunchServices 注销实现（测试可注入；生产走 lsregister）。
+    private let launchServicesUnregister: @Sendable (String) -> LaunchServicesCleaner.Outcome
 
     public init(
         app: AppRecord,
@@ -264,7 +271,8 @@ public final class UninstallModel {
         itemTrashHandler: ItemTrashHandler? = nil,
         appTrashHandler: AppTrashHandler? = nil,
         runningAppQuitHandler: RunningAppQuitHandler? = nil,
-        isRunningCheck: ((String?) -> Bool)? = nil
+        isRunningCheck: ((String?) -> Bool)? = nil,
+        launchServicesUnregister: (@Sendable (String) -> LaunchServicesCleaner.Outcome)? = nil
     ) {
         self.app = app
         self.layoutStore = layoutStore
@@ -275,6 +283,8 @@ public final class UninstallModel {
         self.runningAppQuitHandler = runningAppQuitHandler
             ?? { bundleId, force in await Self.waitForTermination(bundleId: bundleId, force: force) }
         self.isRunningCheck = isRunningCheck ?? { Self.isRunning(bundleId: $0) }
+        self.launchServicesUnregister = launchServicesUnregister
+            ?? { path in LaunchServicesCleaner.unregister(appPath: path) }
         self.isAppRunning = self.isRunningCheck(app.bundleId)
     }
 
@@ -407,6 +417,9 @@ public final class UninstallModel {
         var lines = ["卸载「\(report.appName)」结果"]
         lines.append(report.appConclusionText)
         lines.append("已清理关联文件：\(report.trashedCount) 项")
+        if let launchServices = report.launchServices, launchServices.attemptedCount > 0 {
+            lines.append("系统记录：\(launchServices.summary)")
+        }
         if report.trashedBytes > 0 {
             lines.append("已移入废纸篓：\(Self.formattedBytes(report.trashedBytes) ?? "")")
         }
@@ -684,6 +697,7 @@ public final class UninstallModel {
             var trashedCount = 0
             var trashedBytes: Int64 = 0
             var failures: [RemovalFailure] = []
+            var launchServices: LaunchServicesCleaner.Outcome?
 
             // 2) 先移应用本体。只有系统真正接收（recycle 返回字典包含该 URL）才算成功；
             //    空字典/未抛错不再当成卸载成功（P0-2）。
@@ -701,6 +715,9 @@ public final class UninstallModel {
                     failures.append(RemovalFailure(path: app.path, message: error.localizedDescription))
                 }
                 if appMoved {
+                    // 本体已离开原路径：必须立刻从 LaunchServices 注销，否则 Finder
+                    // 仍把它当成已安装应用并显示空白文档图标（卸载后的幽灵残留）。
+                    launchServices = await self.unregisterFromLaunchServices(appPath: app.path)
                     self.removeFromLayout(appID: app.id)
                 }
                 if bodyStep > 0 {
@@ -754,7 +771,8 @@ public final class UninstallModel {
                 trashedCount: trashedCount,
                 trashedBytes: trashedBytes,
                 failures: failures,
-                trashLocations: trashLocations
+                trashLocations: trashLocations,
+                launchServices: launchServices
             )
             self.report = report
             if failures.isEmpty {
@@ -783,6 +801,15 @@ public final class UninstallModel {
                 layout.removeApp(id: appID)
             }
         }
+    }
+
+    /// 在后台执行 LaunchServices 注销（lsregister 是同步子进程，不能占主线程）。
+    /// 永远不抛错：文件已经进了废纸篓，注销失败只作为「可修复」信息回报。
+    private func unregisterFromLaunchServices(appPath: String) async -> LaunchServicesCleaner.Outcome {
+        let unregister = launchServicesUnregister
+        return await Task.detached(priority: .utility) {
+            unregister(appPath)
+        }.value
     }
 
     // MARK: - 运行中的应用

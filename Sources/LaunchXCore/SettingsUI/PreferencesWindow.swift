@@ -43,9 +43,20 @@ public final class PreferencesModel {
     /// 取消隐藏应用（AppDelegate 接到 `LaunchpadModel.unhide`：会把未摆放的应用补摆回网格）。
     public var onUnhideApp: ((String) -> Void)?
 
-    public init(store: LayoutStore) {
+    /// 手势硬件能力探测：生产读 `TrackpadTouchMonitor`，测试注入固定值。
+    /// 入口保底必须知道「手势开关打开」是否真的等于「有手势入口」（评审 S2）。
+    private let gestureHardwareAvailable: () -> Bool
+
+    public init(
+        store: LayoutStore,
+        gestureHardwareAvailable: @escaping () -> Bool = { TrackpadTouchMonitor.hasConnectedTrackpad }
+    ) {
         self.store = store
+        self.gestureHardwareAvailable = gestureHardwareAvailable
     }
+
+    /// 只读会话（store.json 由更高版本写入）：设置项全部禁用，落盘型操作一律拒绝。
+    public var isReadOnly: Bool { store.isReadOnlyForFutureVersion }
 
     public func update(_ mutate: (inout AppSettings) -> Void) {
         store.updateSettings(mutate)
@@ -67,7 +78,17 @@ public final class PreferencesModel {
 
     /// 开机启动开关与 SMAppService 对账（面板打开时调用；服务是唯一真相，此字段仅为 UI 镜像）。
     public func syncLoginItemMirror() {
+        // 只读会话里连内存镜像也不改：否则 UI 显示与服务不一致，而落盘又被跳过。
+        guard !isReadOnly else { return }
         store.updateSettings { $0.launchAtLogin = LoginItemService.isEffectivelyEnabled }
+    }
+
+    /// 只读会话下拒绝落盘型操作：给出统一解释，避免「点了、提示成功、其实没保存」（评审 S4）。
+    /// 返回 true 表示已拒绝，调用方直接 return。
+    private func refuseBecauseReadOnly() -> Bool {
+        guard isReadOnly else { return false }
+        ToastManager.shared.error("配置由更高版本的 LaunchX 写入，本次会话只读：该操作不会保存。")
+        return true
     }
 
     // MARK: 隐藏应用
@@ -147,39 +168,30 @@ public final class PreferencesModel {
 
     // MARK: 唤起入口保底（P1-11）
 
-    /// 应用的全部唤起入口。
-    public enum EntryKind: Hashable, Sendable {
-        case menuBarIcon
-        case dockIcon
-        case hotKey
-        case pinchGesture
+    /// 当前设置下的入口可用性快照（手势只有硬件在位才算入口）。
+    public func entryAvailability(in settings: AppSettings? = nil) -> EntryAvailability {
+        EntryAvailability(
+            settings: settings ?? store.state.settings,
+            gestureHardwareAvailable: gestureHardwareAvailable()
+        )
     }
 
     /// 除指定入口外是否还存在其它可用入口。
     public func hasAlternativeEntry(excluding kind: EntryKind, in settings: AppSettings? = nil) -> Bool {
-        let s = settings ?? store.state.settings
-        // 原始触点手势通道无需任何权限，开关即有效入口。
-        let gestureEntry = TrackpadTouchMonitor.isEntryAvailable(enabled: s.pinchGestureEnabled)
-        switch kind {
-        case .menuBarIcon:
-            return s.hotKey != .none || gestureEntry || s.showDockIcon
-        case .dockIcon:
-            return s.hotKey != .none || gestureEntry || s.showMenuBarIcon
-        case .hotKey:
-            return gestureEntry || s.showMenuBarIcon || s.showDockIcon
-        case .pinchGesture:
-            return s.hotKey != .none || s.showMenuBarIcon || s.showDockIcon
-        }
+        entryAvailability(in: settings).hasAlternativeEntry(excluding: kind)
     }
 
-    /// 当前是否至少有一个唤起入口（AppDelegate 兜底判定同一逻辑）。
-    public var hasAnyEntry: Bool {
-        let s = store.state.settings
-        return s.showMenuBarIcon || s.showDockIcon || s.hotKey != .none
-            || TrackpadTouchMonitor.isEntryAvailable(enabled: s.pinchGestureEnabled)
-    }
+    /// 当前是否至少有一个唤起入口（AppDelegate 的启动兜底走同一实现）。
+    public var hasAnyEntry: Bool { entryAvailability().hasAnyEntry }
 
     private func blockLastEntry() {
+        let availability = entryAvailability()
+        // 手势开关开着但没有触控板时，「至少保留一个入口」的通用文案会让人误会，
+        // 需要明确指出真正可用的入口只剩图标 / 快捷键（评审 S2）。
+        if availability.pinchGestureEnabled && !availability.gestureHardwareAvailable {
+            ToastManager.shared.error("无法关闭：未检测到触控板，手势入口当前不可用；请至少保留一个图标入口或先设置快捷键。")
+            return
+        }
         ToastManager.shared.error("无法关闭：至少保留一个唤起入口（快捷键、手势或图标）。")
     }
 
@@ -210,36 +222,30 @@ public final class PreferencesModel {
     // MARK: 来源管理
 
     public func addSource(url: URL) {
+        guard !refuseBecauseReadOnly() else { return }
         let path = url.path
         guard !store.state.sources.contains(where: { $0.path == path }) else { return }
         updateSources { $0.append(SourceConfig(path: path, enabled: true, kind: .custom)) }
         ToastManager.shared.success("已添加应用来源：\(url.lastPathComponent)")
     }
 
+    /// 删除来源。确认由视图层以 **sheet** 附着在设置窗上呈现（见 `ConfirmationSheet`）：
+    /// 模型里同步 `runModal()` 既会被抬到面板之上的设置窗盖住（评审 S1），
+    /// 也让这类破坏性流程永远无法单测（评审 S5）。
     public func removeSource(id: UUID) {
+        guard !refuseBecauseReadOnly() else { return }
         guard let source = store.state.sources.first(where: { $0.id == id }) else { return }
         guard canRemoveSource(source) else {
             ToastManager.shared.error("内置「应用程序」来源不能删除")
             return
         }
-        let affected = affectedAppCount(for: source)
-        guard confirmSourceChange(title: "删除来源「\(displayName(for: source))」？", affected: affected) else { return }
         updateSources { $0.removeAll { $0.id == id } }
+        ToastManager.shared.success("已删除来源「\(displayName(for: source))」")
     }
 
     public func setSourceEnabled(id: UUID, enabled: Bool) {
-        guard let source = store.state.sources.first(where: { $0.id == id }) else { return }
-        if !enabled {
-            let affected = affectedAppCount(for: source)
-            // 关闭来源会让已摆放应用被 rescan 从布局移除：有应用或内置来源时必须确认
-            if affected > 0 || source.kind == .defaultApps {
-                guard confirmSourceChange(
-                    title: "关闭来源「\(displayName(for: source))」？",
-                    affected: affected,
-                    extra: "重新启用后，这些应用会作为「新应用」出现在最后一页，原排列与文件夹归类不会恢复。"
-                ) else { return }
-            }
-        }
+        guard !refuseBecauseReadOnly() else { return }
+        guard store.state.sources.contains(where: { $0.id == id }) else { return }
         updateSources { sources in
             if let index = sources.firstIndex(where: { $0.id == id }) {
                 sources[index].enabled = enabled
@@ -258,43 +264,162 @@ public final class PreferencesModel {
         return URL(fileURLWithPath: source.path).lastPathComponent
     }
 
-    /// 该来源当前布局中有多少应用（用于「将移除 N 个应用」提示）。
-    public func affectedAppCount(for source: SourceConfig) -> Int {
-        let directories = sourceDirectories(for: source)
-        guard !directories.isEmpty else { return 0 }
-        return store.state.layout.apps.values.filter { app in
-            directories.contains { app.path.hasPrefix($0 + "/") }
-        }.count
-    }
-
     private func sourceDirectories(for source: SourceConfig) -> [String] {
         source.kind == .defaultApps ? SourceConfig.defaultAppsDirectories() : [source.path]
     }
 
-    /// 来源变更确认弹窗：明确列出受影响的已摆放应用数量；后果不显然时用 extra 补一句。
-    private func confirmSourceChange(title: String, affected: Int, extra: String? = nil) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = title
-        let consequence = affected > 0
-            ? "将从启动台移除该来源下的 \(affected) 个应用，其排序位置、文件夹归类与隐藏状态会被清除。"
-            : "该来源下没有已摆放的应用，不会影响当前布局。"
-        alert.informativeText = extra.map { "\(consequence)\n\($0)" } ?? consequence
-        alert.addButton(withTitle: "继续")
-        alert.addButton(withTitle: "取消")
-        NSApp.activate(ignoringOtherApps: true)
-        return alert.runModal() == .alertFirstButtonReturn
+    // MARK: 来源变更的后果（模型只给事实，呈现交给视图）
+
+    /// 某来源目录下的应用分布。
+    public struct SourceImpact: Equatable, Sendable {
+        /// 已摆放的应用数：关闭 / 删除来源后会被移出网格。
+        public let placed: Int
+        /// 仅在注册表中的应用数（隐藏 / 恢复默认布局后未摆放）：文件仍在磁盘上时会被保留。
+        public let unplaced: Int
+
+        public init(placed: Int, unplaced: Int) {
+            self.placed = placed
+            self.unplaced = unplaced
+        }
+
+        public var total: Int { placed + unplaced }
+    }
+
+    /// 统计来源目录下的应用（按目录边界匹配，`/Applications2` 不会命中 `/Applications`）。
+    public func sourceImpact(for source: SourceConfig) -> SourceImpact {
+        let directories = sourceDirectories(for: source)
+        guard !directories.isEmpty else { return SourceImpact(placed: 0, unplaced: 0) }
+        let placedIDs = Set(store.state.layout.placedAppIDs)
+        var placed = 0
+        var unplaced = 0
+        for app in store.state.layout.apps.values
+        where PathBoundary.isInsideAny(app.path, directories: directories) {
+            if placedIDs.contains(app.id) {
+                placed += 1
+            } else {
+                unplaced += 1
+            }
+        }
+        return SourceImpact(placed: placed, unplaced: unplaced)
+    }
+
+    /// 需要用户二次确认的设置操作。
+    public enum ConfirmationAction: Hashable, Sendable {
+        case removeSource(UUID)
+        case disableSource(UUID)
+        case restoreLayout
+    }
+
+    /// 确认弹窗内容（视图以 sheet 呈现，默认按钮是「取消」，破坏动作必须显式点按）。
+    public struct SettingsConfirmation: Equatable, Sendable {
+        public let title: String
+        public let message: String
+        /// 破坏性按钮标题；默认（回车）按钮始终是「取消」，与卸载器的约定一致。
+        public let confirmTitle: String
+
+        public init(title: String, message: String, confirmTitle: String) {
+            self.title = title
+            self.message = message
+            self.confirmTitle = confirmTitle
+        }
+    }
+
+    public func confirmation(for action: ConfirmationAction) -> SettingsConfirmation {
+        switch action {
+        case .removeSource(let id):
+            guard let source = store.state.sources.first(where: { $0.id == id }) else {
+                return Self.staleSourceConfirmation(actionTitle: "删除")
+            }
+            return SettingsConfirmation(
+                title: "删除来源「\(displayName(for: source))」？",
+                message: Self.sourceChangeMessage(
+                    for: sourceImpact(for: source),
+                    lastEnabledSource: isLastEnabledSource(excluding: id)
+                ),
+                confirmTitle: "删除"
+            )
+        case .disableSource(let id):
+            guard let source = store.state.sources.first(where: { $0.id == id }) else {
+                return Self.staleSourceConfirmation(actionTitle: "关闭")
+            }
+            let message = Self.sourceChangeMessage(
+                for: sourceImpact(for: source),
+                lastEnabledSource: isLastEnabledSource(excluding: id)
+            ) + "\n重新启用后，这些应用会作为「新应用」出现在最后一页，原排列与文件夹归类不会恢复。"
+            return SettingsConfirmation(
+                title: "关闭来源「\(displayName(for: source))」？",
+                message: message,
+                confirmTitle: "关闭"
+            )
+        case .restoreLayout:
+            return SettingsConfirmation(
+                title: "恢复默认布局？",
+                message: "将清除页面与文件夹排列，并重新按扫描结果排列；隐藏状态与使用记录会保留。",
+                confirmTitle: "恢复"
+            )
+        }
+    }
+
+    /// 执行已确认的操作（确认步骤由视图层完成）。
+    public func perform(_ action: ConfirmationAction) {
+        switch action {
+        case .removeSource(let id):
+            removeSource(id: id)
+        case .disableSource(let id):
+            setSourceEnabled(id: id, enabled: false)
+        case .restoreLayout:
+            restoreDefaultLayout()
+        }
+    }
+
+    /// 关闭来源是否需要二次确认：只有「会真的影响布局」时才打断用户。
+    ///
+    /// 判据与旧实现保持同一档（有受影响应用 / 内置来源），并补上「最后一个启用来源」：
+    /// 关掉它等于让启动台没有可扫描的来源，后果不显然，必须说明。
+    public func needsDisableConfirmation(for source: SourceConfig) -> Bool {
+        guard source.enabled else { return false }
+        return sourceImpact(for: source).total > 0
+            || source.kind == .defaultApps
+            || isLastEnabledSource(excluding: source.id)
+    }
+
+    /// 该来源之外是否已没有启用中的来源（关闭 / 删除后启动台将无来源可扫）。
+    private func isLastEnabledSource(excluding id: UUID) -> Bool {
+        !store.state.sources.contains { $0.enabled && $0.id != id }
+    }
+
+    private static func staleSourceConfirmation(actionTitle: String) -> SettingsConfirmation {
+        SettingsConfirmation(
+            title: "该来源已不存在",
+            message: "来源列表已变化，请刷新后重试。",
+            confirmTitle: actionTitle
+        )
+    }
+
+    /// 来源变更的后果说明。文案必须与 `SyncEngine.merge` 的实际行为一致（评审 S6）：
+    /// - 已摆放应用要**连续两次**扫描缺失才从布局与注册表移除（第一次只标记）；
+    /// - 未摆放（隐藏）应用只要文件还在磁盘上就会被保留在注册表里。
+    private static func sourceChangeMessage(for impact: SourceImpact, lastEnabledSource: Bool) -> String {
+        var lines: [String] = []
+        if impact.placed > 0 {
+            lines.append("将从启动台移出该来源下的 \(impact.placed) 个应用：首次重扫后它们会先留在原处，连续两次扫描仍找不到后才会从布局与注册表移除——排序位置、文件夹归类、改名与使用记录会一并丢失。")
+        } else {
+            lines.append("该来源下没有已摆放的应用，不会影响当前布局。")
+        }
+        if impact.unplaced > 0 {
+            lines.append("另有 \(impact.unplaced) 个未摆放（隐藏）应用：文件仍在磁盘上，会保留在注册表中，但不会再被扫描，也不会出现在启动台或搜索结果里。")
+        }
+        if lastEnabledSource {
+            lines.append("这是最后一个启用的来源：继续后启动台将没有可扫描的来源。")
+        }
+        return lines.joined(separator: "\n")
     }
 
     // MARK: 高级操作
 
+    /// 恢复默认布局（确认由视图层以 sheet 呈现，见 `ConfirmationAction`）。
     public func restoreDefaultLayout() {
-        let alert = NSAlert()
-        alert.messageText = "恢复默认布局？"
-        alert.informativeText = "将清除页面与文件夹排列，并重新按扫描结果排列；隐藏状态与使用记录会保留。"
-        alert.addButton(withTitle: "恢复")
-        alert.addButton(withTitle: "取消")
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard !refuseBecauseReadOnly() else { return }
         store.resetLayout()
         onRescan?()
         ToastManager.shared.success("已恢复默认布局")
@@ -460,6 +585,7 @@ struct GeneralSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .disabled(prefs.isReadOnly)
         .onAppear { prefs.syncLoginItemMirror() }
     }
 }
@@ -488,6 +614,9 @@ struct HotKeyRecorderRow: View {
                     errorMessage = prefs.tryApplyHotKey(recorded)
                 }
             )
+            // .disabled 只会传递 environment，内嵌 NSView 仍会收到 mouseDown；
+            // 只读会话必须显式屏蔽命中测试（评审 S4）。
+            .allowsHitTesting(!prefs.isReadOnly)
             Button {
                 prefs.clearHotKey()
             } label: {
@@ -496,7 +625,7 @@ struct HotKeyRecorderRow: View {
                     .frame(width: 22, height: 22)
             }
             .buttonStyle(.bordered)
-            .disabled(spec == .none)
+            .disabled(spec == .none || prefs.isReadOnly)
             .accessibilityLabel("清除快捷键")
         }
         .alert("快捷键无效", isPresented: Binding(

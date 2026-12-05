@@ -569,19 +569,19 @@ struct PageGridView: View {
     var body: some View {
         Group {
             if pageIndex < model.layout.pages.count {
-                let items = model.layout.pages[pageIndex].items
-                // 固定行列网格（行优先切片，与 LazyVGrid 排布一致）：每页 ≤35 格
+                // 固定行列网格（行优先切行，与 LazyVGrid 排布一致）：每页 ≤capacity 格
                 // （默认密度 7×5，其他密度也在几十格量级），Lazy 的按需物化带不来
                 // 任何收益，反而让几何驱动的逐帧重物化成为跟手掉帧的元凶。
+                let items = model.layout.pages[pageIndex].items
                 let columnCount = model.density.columns
-                let rows: [[SlotItem]] = stride(from: 0, to: items.count, by: columnCount).map {
-                    Array(items[$0..<min($0 + columnCount, items.count)])
-                }
+                let rows = model.density.rows(from: items)
                 // 选中 / 悬停目标在这里取一次、按值传给格子：格子不直接读这两个
                 // 高频变化的集合，框选逐帧 / 换悬停目标时只有状态真变了的格子重算 body。
                 let selected = model.selectedAppIDs
                 let hover = model.hoverTarget
-                VStack(alignment: .center, spacing: metrics.gridSpacing) {
+                // 行左对齐：不满的一行（非满页的末行）必须与上面各行左对齐，
+                // 不能各自在页宽里居中——否则短行整体右移半格，列与列错开
+                VStack(alignment: .leading, spacing: metrics.gridSpacing) {
                     ForEach(rows.indices, id: \.self) { rowIndex in
                         HStack(alignment: .center, spacing: metrics.columnSpacing) {
                             // 格子身份跟随条目（appID / folderID），不跟格位下标：
@@ -618,9 +618,11 @@ struct PageGridView: View {
                 }
                 // 先把内容锚定在整页网格虚拟尺寸的左上角，再在可用区域内顶部居中：
                 // 末页剩余项保持与满页相同的格位（不随条数收缩漂移到页面中央）；
-                // 顶部对齐 + 顶 padding 对齐 LaunchOS 首行位置（首行紧贴搜索栏下方）
+                // 顶部对齐 + 顶 padding 对齐 LaunchOS 首行位置（首行紧贴搜索栏下方）。
+                // 宽度按满页列数算（= 每行最多几格），短行因此不会改变页宽、也不会被居中。
                 .frame(
-                    width: CGFloat(model.density.columns) * metrics.cellWidth,
+                    width: CGFloat(columnCount) * metrics.cellWidth
+                        + CGFloat(max(columnCount - 1, 0)) * metrics.columnSpacing,
                     height: CGFloat(model.density.rows) * metrics.cellHeight
                         + CGFloat(model.density.rows - 1) * metrics.gridSpacing,
                     alignment: .topLeading

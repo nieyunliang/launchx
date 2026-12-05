@@ -263,9 +263,19 @@ struct AppCell: View {
         // Caps Lock / 数字键盘等标志位不能影响「⌘ 点击 = 多选」（P3-1）。
         if InteractionModifiers.hasCommand(NSEvent.modifierFlags), !isSearchResult {
             model.toggleSelection(appID: app.id)
+        } else if Self.claimsClickForPinchSession() {
+            // 捏合会话的收尾手指（见 LaunchpadWindowController 的 tap 认领）：只收起面板。
+            model.dismissWithoutLaunch()
         } else {
             model.launch(appID: app.id)
         }
+    }
+
+    /// 「捏合后又触发了系统 app」的兜底：捏合会话/收尾窗口内，落在图标上的点击
+    /// 一律不启动应用，只收起面板。真点按（tap-to-click）本该有鼠标移动，捏合的
+    /// 收尾手指滑到图标上不会有——但这不是可靠判据，宁可在 0.3s 内少认一次点击。
+    static var claimsClickForPinchSession: () -> Bool = {
+        LaunchpadWindowController.isPinchClickWindowOpen()
     }
 
     /// 播放点击弹簧回弹；「减弱动态效果」开启时静默跳过。
