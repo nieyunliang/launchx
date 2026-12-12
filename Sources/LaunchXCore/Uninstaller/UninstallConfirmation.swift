@@ -53,6 +53,7 @@ enum UninstallConfirmation {
         }
         lines.append("应用本体：\(summary.appPath)")
         lines.append("全部内容进入废纸篓，可随时恢复；清倒废纸篓后才会释放空间。")
+        lines.append("如果系统要求管理员权限，授权后会继续本次卸载。")
         if summary.isAppRunning {
             lines.append("")
             lines.append("⚠️ 该应用正在运行：卸载前会先请求它退出，未保存的内容可能丢失。")
@@ -75,7 +76,7 @@ enum UninstallConfirmation {
         }
         if summary.requiresAdminCount > 0 {
             lines.append("")
-            lines.append("\(summary.requiresAdminCount) 项位于 /Library，需要管理员权限，可能删除失败。")
+            lines.append("\(summary.requiresAdminCount) 项位于 /Library，可能需要管理员授权。")
         }
 
         let actions: [ConfirmationSheet.Action]

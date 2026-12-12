@@ -45,8 +45,12 @@ public struct AppRecord: Codable, Hashable, Identifiable, Sendable {
     public var hidden: Bool
     /// 是否为替身文件启动项。
     public var isAlias: Bool
-    /// 首次进入索引的时间（Date Added / Newest First 排序与 NEW 徽章依据）。
+    /// 首次进入索引的时间，作为缺少目录添加日期时的排序依据。
     public var addedAt: Date
+    /// macOS 记录的应用加入所在目录的日期。
+    public var directoryAddedAt: Date?
+    /// 能与应用对应的最新系统安装记录。
+    public var installedAt: Date?
     /// 最近一次启动时间（Date Last Opened / Last Used 排序依据）。
     public var lastOpenedAt: Date?
     /// 累计启动次数（Most/Least Recent 使用强度参考）。
@@ -67,6 +71,8 @@ public struct AppRecord: Codable, Hashable, Identifiable, Sendable {
         hidden: Bool = false,
         isAlias: Bool = false,
         addedAt: Date = Date(),
+        directoryAddedAt: Date? = nil,
+        installedAt: Date? = nil,
         lastOpenedAt: Date? = nil,
         launchCount: Int = 0,
         isNew: Bool = true,
@@ -82,6 +88,8 @@ public struct AppRecord: Codable, Hashable, Identifiable, Sendable {
         self.hidden = hidden
         self.isAlias = isAlias
         self.addedAt = addedAt
+        self.directoryAddedAt = directoryAddedAt
+        self.installedAt = installedAt
         self.lastOpenedAt = lastOpenedAt
         self.launchCount = launchCount
         self.isNew = isNew
@@ -90,7 +98,7 @@ public struct AppRecord: Codable, Hashable, Identifiable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, name, bundleName, bundleId, version, path, category
-        case hidden, isAlias, addedAt, lastOpenedAt, launchCount, isNew, missingScans
+        case hidden, isAlias, addedAt, directoryAddedAt, installedAt, lastOpenedAt, launchCount, isNew, missingScans
     }
 
     /// 容错解码：旧版本 / 手工编辑 / 同步工具造成的单字段缺失不应让整份布局失效。
@@ -108,6 +116,8 @@ public struct AppRecord: Codable, Hashable, Identifiable, Sendable {
         self.hidden = c.tolerant(Bool.self, forKey: .hidden, default: false)
         self.isAlias = c.tolerant(Bool.self, forKey: .isAlias, default: false)
         self.addedAt = c.tolerant(Date.self, forKey: .addedAt, default: Date())
+        self.directoryAddedAt = c.tolerantOptional(Date.self, forKey: .directoryAddedAt)
+        self.installedAt = c.tolerantOptional(Date.self, forKey: .installedAt)
         self.lastOpenedAt = c.tolerantOptional(Date.self, forKey: .lastOpenedAt)
         self.launchCount = c.tolerant(Int.self, forKey: .launchCount, default: 0)
         self.isNew = c.tolerant(Bool.self, forKey: .isNew, default: false)
@@ -295,6 +305,24 @@ public struct LayoutSnapshot: Codable, Hashable, Sendable {
                 }
                 return item
             }
+        }
+    }
+
+    /// 卸载腾出网格槽位后，从第一个受影响的页面开始按原顺序补齐后续各页。
+    mutating func removeUninstalledApps(_ appIDs: [String], capacityPerPage: Int) {
+        guard !appIDs.isEmpty else { return }
+        let previousCounts = pages.map(\.slotCount)
+        for id in appIDs {
+            removeApp(id: id)
+        }
+        guard let first = pages.indices.first(where: { pages[$0].slotCount < previousCounts[$0] }) else { return }
+        let pageIDs = pages.map(\.id)
+        ReorganizeEngine.reorganizeAcrossPages(
+            &self, scope: .selectedPages(Array(first..<pages.count)), capacityPerPage: capacityPerPage
+        )
+        // 滚动模式用页 ID 定位；补位后仍存在的页面保留原锚点。
+        for index in first..<min(pages.count, pageIDs.count) {
+            pages[index].id = pageIDs[index]
         }
     }
 

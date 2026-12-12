@@ -474,13 +474,20 @@ public final class LaunchpadModel {
     /// 数百毫秒甚至更久（首次启动 / Gatekeeper 校验），等待会让点击显得迟滞。
     /// 启动失败时面板已收起，用 Toast 提示，不记录使用、不重排。
     public func launch(appID: String) {
+        launch(appID: appID, allowPressAnimation: false)
+    }
+
+    func launch(appID: String, allowPressAnimation: Bool) {
         guard let app = layout.apps[appID] else { return }
         lastLaunchError = nil
-        // 应用立即开始启动，同时让图标的按压关键帧先呈现一小段时间；
-        // 若在这里同步收起面板，AppCell 的点击弹簧会随视图一起消失。
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(120))
-            self?.dismissPanel()
+        if allowPressAnimation {
+            // 给 AppCell 的按压动画留出时间，应用仍立即开始启动。
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(120))
+                self?.dismissPanel()
+            }
+        } else {
+            dismissPanel()
         }
         let url = URL(fileURLWithPath: app.path)
         let appName = app.name
@@ -681,12 +688,7 @@ public final class LaunchpadModel {
         }
         do {
             _ = try await FinderActions.moveToTrash(app)
-            store.updateLayout { layout in
-                layout.removeApp(id: appID)
-            }
-            // 被移出布局的 id 不能留在选择集里（否则工具栏计数虚高、可生成单人文件夹）。
-            selectedAppIDs.remove(appID)
-            reconcileOpenedFolder()
+            appDidGetUninstalled(appID: appID)
             if app.isAlias {
                 ToastManager.shared.show(.info, "已删除替身「\(app.name)」（不影响原应用）")
             }
@@ -714,10 +716,9 @@ public final class LaunchpadModel {
     /// 卸载器若只 `layoutStore.updateLayout`，被移出的 id 会留在选择集里（工具栏计数虚高、
     /// 可生成单人文件夹），打开态文件夹也可能指向已空的文件夹。
     public func appDidGetUninstalled(appID: String) {
-        store.updateLayout { layout in
-            layout.removeApp(id: appID)
-        }
+        store.removeUninstalledApps([appID])
         selectedAppIDs.remove(appID)
+        currentPage = min(currentPage, pageCount - 1)
         reconcileOpenedFolder()
     }
 
@@ -1098,6 +1099,25 @@ public final class LaunchpadModel {
     @ObservationIgnored private var incompleteRetry = IncompleteBundleRetry()
     @ObservationIgnored private var incompleteRetryWork: DispatchWorkItem?
 
+    /// 「疑似已卸载」的延迟复查工作项（见 `scheduleVanishedRecheck`）。
+    @ObservationIgnored private var vanishedRecheckWork: DispatchWorkItem?
+    /// 已排入复查的应用 id（同一批不重复排队）。
+    @ObservationIgnored private var vanishedRecheckIDs: Set<String> = []
+    /// 已做过自动收尾的应用 id，避免同一 id 反复注销 / 反复清残留。
+    @ObservationIgnored private var autoCleanedAppIDs: Set<String> = []
+    /// 自动收尾执行器（测试可注入）。
+    @ObservationIgnored var vanishedCleaner: @Sendable (AppRecord) async -> VanishedAppCleaner.Outcome = { app in
+        await VanishedAppCleaner.clean(app: app)
+    }
+
+    /// 首次判定缺失后的复查延迟。
+    ///
+    /// 为什么是延迟而不是立刻删：扫描与删除之间可能隔着一次 Finder 替换安装
+    /// （旧 bundle 已移走、新 bundle 还没落位），立刻删会把用户排列一起删掉。
+    /// 但也不能像旧实现那样等「第二次扫描」——那要用户重启或手动重扫，
+    /// 已卸载的格子就永远留在网格上。2.5 秒足够覆盖安装落位，又短到用户无感。
+    static let vanishedRecheckDelay: TimeInterval = 2.5
+
     /// 扫描串行化：同一时刻只跑一次扫描，进行中的请求合并成结束后的一次补扫。
     /// 并发扫描会让两次合并看到同一个文件系统快照（如 Finder 替换安装的缺口），
     /// 「连续两次缺失才移除」的宽限一次就被耗尽，用户排列被删。
@@ -1124,9 +1144,10 @@ public final class LaunchpadModel {
                 let incomplete = diagnostics.incompleteBundles.map(\.path)
                 self.uninstallBlockReasonCache.removeAll()
                 // 合并 + 排序合成一次落盘
+                var pendingRemoval: [String] = []
                 self.store.batchUpdates {
                     self.store.updateLayout { layout in
-                        _ = SyncEngine.merge(
+                        let result = SyncEngine.merge(
                             scanned: diagnostics.records,
                             into: &layout,
                             capacityPerPage: capacity,
@@ -1135,6 +1156,7 @@ public final class LaunchpadModel {
                             // 而保留一个打不开的格子用户可以自行处理
                             unreadablePrefixes: unreadable + incomplete
                         )
+                        pendingRemoval = result.pendingRemovalIDs
                         // 保留既有使用统计与 NEW 状态：merge 刷新元数据已保留；
                         // 这里恢复 addedAt（merge 不覆盖在册 addedAt，无需处理）
                     }
@@ -1149,9 +1171,13 @@ public final class LaunchpadModel {
                     mode: self.settings.iconColorMode
                 )
                 self.pruneSelection()
+                self.currentPage = min(self.currentPage, self.pageCount - 1)
                 self.reconcileOpenedFolder()
                 self.notifyUnreadableDirectories(unreadable)
                 self.scheduleIncompleteBundleRetry(incomplete)
+                // 首次判定缺失的应用：自己安排一次延迟复查，复查仍不存在就立刻移除并收尾。
+                // 不依赖用户重启 / 手动重扫——已卸载的格子不该留在网格上等人处理。
+                self.scheduleVanishedRecheck(pendingRemoval, unreadablePrefixes: unreadable + incomplete)
                 self.scanInFlight = false
                 if self.rescanRequestedDuringScan {
                     self.rescanRequestedDuringScan = false
@@ -1163,9 +1189,121 @@ public final class LaunchpadModel {
         }
     }
 
+    /// 为「首次判定缺失」的应用安排一次延迟复查。
+    ///
+    /// 复查只做一次轻量 `fileExists`：确认消失就立即移除并做卸载收尾（注销
+    /// LaunchServices + 清残留），文件又回来了（安装落位 / 外置卷重新挂载）就
+    /// 把缺失计数清零，当作什么都没发生。
+    ///
+    /// 这是「自动清理」的核心：用户不需要重启 LaunchX、不需要打开设置手动重扫、
+    /// 也不需要进卸载器，删掉应用后网格自己就干净了。
+    private func scheduleVanishedRecheck(_ appIDs: [String], unreadablePrefixes: [String]) {
+        guard !appIDs.isEmpty else { return }
+        let fresh = Set(appIDs).subtracting(vanishedRecheckIDs)
+        guard !fresh.isEmpty else { return }
+        vanishedRecheckIDs.formUnion(fresh)
+
+        // 已有排队的复查就沿用：一次复查会处理当前全部待定项。
+        guard vanishedRecheckWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.vanishedRecheckWork = nil
+                self?.runVanishedRecheck(unreadablePrefixes: unreadablePrefixes)
+            }
+        }
+        vanishedRecheckWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.vanishedRecheckDelay, execute: work)
+    }
+
+    /// 执行复查：确认消失的立即移除并收尾；回来的清零缺失计数。
+    private func runVanishedRecheck(unreadablePrefixes: [String]) {
+        let pending = vanishedRecheckIDs
+        vanishedRecheckIDs.removeAll()
+        guard !pending.isEmpty else { return }
+
+        let fileManager = FileManager.default
+        var confirmed: [AppRecord] = []
+        var resurrected: [String] = []
+
+        for appID in pending {
+            guard let app = layout.apps[appID], !app.isAlias else { continue }
+            if SyncEngine.isConfirmedVanished(
+                path: app.path,
+                underUnreadablePrefixes: unreadablePrefixes,
+                fileManager: fileManager
+            ) {
+                confirmed.append(app)
+            } else {
+                resurrected.append(appID)
+            }
+        }
+
+        // 文件又回来了：清零缺失计数，避免下一次扫描把它当成「第二次缺失」误删。
+        if !resurrected.isEmpty {
+            store.updateLayout { layout in
+                for appID in resurrected {
+                    layout.apps[appID]?.missingScans = 0
+                }
+            }
+        }
+
+        guard !confirmed.isEmpty else { return }
+
+        // 先从布局移除（用户立刻看到网格干净），再在后台做卸载收尾。
+        store.batchUpdates {
+            store.removeUninstalledApps(confirmed.map(\.id))
+            store.applyActiveSort()
+        }
+        selectedAppIDs.subtract(confirmed.map(\.id))
+        currentPage = min(currentPage, pageCount - 1)
+        reconcileOpenedFolder()
+
+        let toClean = confirmed.filter { !autoCleanedAppIDs.contains($0.id) }
+        guard !toClean.isEmpty else { return }
+        autoCleanedAppIDs.formUnion(toClean.map(\.id))
+
+        let cleaner = vanishedCleaner
+        Task.detached(priority: .utility) { [weak self] in
+            var totalTrashed = 0
+            var totalBytes: Int64 = 0
+            var unregistered = 0
+            for app in toClean {
+                let outcome = await cleaner(app)
+                totalTrashed += outcome.trashedCount
+                totalBytes += outcome.trashedBytes
+                unregistered += outcome.unregisteredPaths
+            }
+            await MainActor.run { [weak self] in
+                self?.reportAutoCleanup(
+                    apps: toClean,
+                    trashed: totalTrashed,
+                    bytes: totalBytes,
+                    unregistered: unregistered
+                )
+            }
+        }
+    }
+
+    /// 自动收尾的用户可见反馈：只在真的清掉了东西时提示，避免每次删除都弹一次。
+    private func reportAutoCleanup(
+        apps: [AppRecord],
+        trashed: Int,
+        bytes: Int64,
+        unregistered: Int
+    ) {
+        guard trashed > 0 || unregistered > 0 else { return }
+        var parts: [String] = []
+        if unregistered > 0 { parts.append("清除系统登记 \(unregistered) 项") }
+        if trashed > 0 {
+            let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+            parts.append("清理残留 \(trashed) 项（\(size)）")
+        }
+        let name = apps.count == 1 ? apps[0].name : "\(apps.count) 个应用"
+        ToastManager.shared.show(.info, "已自动清理「\(name)」：\(parts.joined(separator: "，"))")
+    }
+
     /// 扫描结果里仍有未完成 bundle 时按退避间隔安排轻量探测（见 `IncompleteBundleRetry`）。
-    private func scheduleIncompleteBundleRetry(_ paths: [String]) {
-        switch incompleteRetry.scanCompleted(incomplete: Set(paths)) {
+    private func scheduleIncompleteBundleRetry(_ paths: [String]) {        switch incompleteRetry.scanCompleted(incomplete: Set(paths)) {
         case .cancel:
             incompleteRetryWork?.cancel()
             incompleteRetryWork = nil
@@ -1212,11 +1350,15 @@ public final class LaunchpadModel {
         }
     }
 
-    /// 打开态文件夹已不存在（被摘空删除 / 已移出网格）时关闭它。
-    /// 否则模型仍认为在文件夹视图里：网格已回退渲染，但键盘/滑动/回车全被 `openedFolder` 挡住。
+    /// 跟随打开的文件夹所在页；文件夹被移除时关闭。
     private func reconcileOpenedFolder() {
-        if openedFolder != nil, openedFolderRecord == nil {
+        guard let opened = openedFolder else { return }
+        guard let page = layout.pageIndexOfFolder(opened.folderID) else {
             closeFolder()
+            return
+        }
+        if page != opened.page {
+            openedFolder = (page, opened.folderID)
         }
     }
 

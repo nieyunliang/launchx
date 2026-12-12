@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - SortKey
 
-/// 排序键（原版 9 种；Custom 为唯一可拖拽模式）。
+/// 排序键（Custom 为唯一可拖拽模式）。
 public enum SortKey: String, Codable, CaseIterable, Sendable {
     case custom
     case name
@@ -13,6 +13,7 @@ public enum SortKey: String, Codable, CaseIterable, Sendable {
     case leastRecent
     case oldestFirst
     case newestFirst
+    case newestInstalled
 
     public var label: String {
         switch self {
@@ -25,13 +26,14 @@ public enum SortKey: String, Codable, CaseIterable, Sendable {
         case .leastRecent: "较早使用"
         case .oldestFirst: "最早添加"
         case .newestFirst: "最新添加"
+        case .newestInstalled: "最新安装"
         }
     }
 
     /// 方向固定的键（自身已含方向语义，设置里不显示升序开关）。
     public var hasFixedDirection: Bool {
         switch self {
-        case .mostRecent, .leastRecent, .newestFirst, .oldestFirst: true
+        case .mostRecent, .leastRecent, .newestFirst, .oldestFirst, .newestInstalled: true
         default: false
         }
     }
@@ -39,7 +41,7 @@ public enum SortKey: String, Codable, CaseIterable, Sendable {
     /// 排序生效方向：固定方向键强制取自身方向；其余键回退到设置的升序开关。
     public func effectiveAscending(fallback: Bool) -> Bool {
         switch self {
-        case .mostRecent, .newestFirst: false
+        case .mostRecent, .newestFirst, .newestInstalled: false
         case .leastRecent, .oldestFirst: true
         default: fallback
         }
@@ -240,7 +242,11 @@ public enum SortEngine {
             case .name:
                 primary = (a?.name ?? lhs).localizedStandardCompare(b?.name ?? rhs)
             case .dateAdded, .oldestFirst, .newestFirst:
-                primary = compareOptionalDates(a?.addedAt, b?.addedAt)
+                primary = compareOptionalDates(a?.directoryAddedAt ?? a?.addedAt, b?.directoryAddedAt ?? b?.addedAt)
+            case .newestInstalled:
+                let aDate = a?.isAlias == false ? a?.installedAt ?? a?.directoryAddedAt : nil
+                let bDate = b?.isAlias == false ? b?.installedAt ?? b?.directoryAddedAt : nil
+                primary = compareOptionalDates(aDate, bDate)
             case .dateLastOpened, .mostRecent, .leastRecent:
                 primary = compareOptionalDates(a?.lastOpenedAt, b?.lastOpenedAt)
             case .lastUsed:

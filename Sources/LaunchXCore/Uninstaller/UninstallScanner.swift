@@ -457,12 +457,13 @@ public enum UninstallEngine {
         items: [UninstallItem],
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         trash: TrashHandler = UninstallEngine.systemTrash,
+        permissionFallback: TrashHandler? = nil,
         onEvent: @MainActor @escaping (Outcome) -> Void
     ) async -> (trashed: Int, trashedPaths: [String], failed: [(path: String, error: String)]) {
         var trashed = 0
         var trashedPaths: [String] = []
         var failed: [(path: String, error: String)] = []
-        let fileManager = FileManager.default
+        var permissionDenied: [URL] = []
 
         for (index, item) in items.enumerated() {
             // 最后一道闸：任何不在允许根目录内的路径都不交给回收站。
@@ -475,7 +476,7 @@ public enum UninstallEngine {
                 }
                 continue
             }
-            if !fileManager.fileExists(atPath: item.url.path) {
+            if FinderActions.isPathMissing(item.url.path) {
                 // 扫描之后已被其它途径移除：无可删内容，既不算成功也不算失败
             } else {
                 if item.category == .launchItems {
@@ -491,12 +492,32 @@ public enum UninstallEngine {
                         failed.append((item.url.path, "未能移到废纸篓（可能没有权限或文件正被占用）"))
                     }
                 } catch {
+                    if permissionFallback != nil, FinderActionError.isTrashPermissionError(error as NSError) {
+                        permissionDenied.append(item.url)
+                    }
                     failed.append((item.url.path, error.localizedDescription))
                 }
             }
             let done = index + 1
             await MainActor.run {
                 onEvent(.progress(done: done, total: items.count, current: item.url.path))
+            }
+        }
+        if let permissionFallback {
+            let pending = permissionDenied.filter { isSafeToTrash($0, home: home) }
+            if !pending.isEmpty {
+                do {
+                    let moved = try await permissionFallback(pending)
+                    let recovered = Set(pending.filter { moved[$0] != nil }.map(\.path))
+                    trashed += recovered.count
+                    trashedPaths.append(contentsOf: pending.map(\.path).filter { recovered.contains($0) })
+                    failed.removeAll { recovered.contains($0.path) }
+                } catch {
+                    let pendingPaths = Set(pending.map(\.path))
+                    failed = failed.map { entry in
+                        pendingPaths.contains(entry.path) ? (entry.path, error.localizedDescription) : entry
+                    }
+                }
             }
         }
         let result = (trashed, trashedPaths, failed)

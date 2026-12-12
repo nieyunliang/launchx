@@ -78,6 +78,11 @@ struct AppsSettingsTab: View {
                 )) {
                     ForEach(SortKey.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
+                if prefs.store.state.settings.activeSortKey == .newestInstalled {
+                    Text("优先使用系统安装记录，找不到记录时用加入所在目录的日期估算。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
                 if !prefs.store.state.settings.activeSortKey.hasFixedDirection,
                    prefs.store.state.settings.activeSortKey != .custom {
                     Picker("排序方向", selection: Binding(

@@ -80,6 +80,18 @@ public final class UninstallModel {
             self.reason = Self.classify(message)
         }
 
+        init(path: String, error: Error) {
+            self.path = path
+            self.message = error.localizedDescription
+            if case .trashRejected? = error as? FinderActionError {
+                self.reason = .trashRejected
+            } else if FinderActionError.isTrashPermissionError(error as NSError) {
+                self.reason = .noPermission
+            } else {
+                self.reason = Self.classify(message)
+            }
+        }
+
         /// 按错误文案归类。系统错误本地化文案不稳定，只做粗分类：
         /// 目的是让失败页能回答「为什么失败、还能不能补救」，不做精确 errno 判断。
         static func classify(_ message: String) -> Reason {
@@ -136,7 +148,8 @@ public final class UninstallModel {
 
         public var appConclusionText: String {
             if appMoved {
-                return appStillPresent ? "应用本体：报告为已移除，但原路径仍存在" : "应用本体：已移到废纸篓"
+                if appStillPresent { return "应用本体：报告为已移除，但原路径仍存在" }
+                return appTrashURL == nil ? "应用本体：原路径已不存在" : "应用本体：已移到废纸篓"
             }
             return "应用本体：仍在 \(appPath)"
         }
@@ -249,13 +262,14 @@ public final class UninstallModel {
     private var scanGeneration = 0
     private var scanTask: Task<Void, Never>?
     private var scanCancellation: ScanCancellation?
-    /// 失败页「重试失败项」的目标（上次没删掉的关联文件）。
+    /// 上次回收失败或因本体失败而未处理的关联文件。
     private var failedTargets: [UninstallItem] = []
     /// 扫描根目录；测试可注入假 home，正常运行取真实用户目录。
     private let homeDirectory: URL
     /// FDA 探测实现；测试可注入固定状态。
     private let fullDiskAccessCheck: (URL) -> FullDiskAccess.Status
     private let itemTrashHandler: ItemTrashHandler
+    private let permissionFallback: ItemTrashHandler?
     private let appTrashHandler: AppTrashHandler
     private let runningAppQuitHandler: RunningAppQuitHandler
     /// 应用运行状态探测（测试可注入；生产走 NSRunningApplication）。
@@ -279,12 +293,17 @@ public final class UninstallModel {
         self.homeDirectory = homeDirectory
         self.fullDiskAccessCheck = fullDiskAccessCheck
         self.itemTrashHandler = itemTrashHandler ?? { urls in try await UninstallEngine.systemTrash(urls) }
-        self.appTrashHandler = appTrashHandler ?? { entry in try await FinderActions.recycleApp(entry) }
+        self.permissionFallback = itemTrashHandler == nil ? AuthorizedTrash.move : nil
+        self.appTrashHandler = appTrashHandler ?? { entry in
+            try await FinderActions.recycleApp(entry, permissionFallback: AuthorizedTrash.move)
+        }
         self.runningAppQuitHandler = runningAppQuitHandler
             ?? { bundleId, force in await Self.waitForTermination(bundleId: bundleId, force: force) }
         self.isRunningCheck = isRunningCheck ?? { Self.isRunning(bundleId: $0) }
         self.launchServicesUnregister = launchServicesUnregister
-            ?? { path in LaunchServicesCleaner.unregister(appPath: path) }
+            // 带上 bundleId：只按 app.path 注销会漏掉 DMG 卷等「真实登记路径」，
+            // 那正是卸载后 Finder 留下幽灵应用的根因。
+            ?? { path in LaunchServicesCleaner.unregister(appPath: path, bundleID: app.bundleId) }
         self.isAppRunning = self.isRunningCheck(app.bundleId)
     }
 
@@ -315,7 +334,7 @@ public final class UninstallModel {
     }
 
     public var appPathMissing: Bool {
-        !FileManager.default.fileExists(atPath: app.path)
+        FinderActions.isPathMissing(app.path)
     }
 
     /// 横幅只在「扫描前 / 扫描中 / 清单可操作」阶段显示；
@@ -409,6 +428,11 @@ public final class UninstallModel {
             guard let failures = grouped[reason], !failures.isEmpty else { return nil }
             return FailureGroup(reason: reason, failures: failures)
         }
+    }
+
+    var hasAppTrashPermissionFailure: Bool {
+        guard let report, !report.appMoved else { return false }
+        return report.failures.contains { $0.path == report.appPath && $0.reason == .noPermission }
     }
 
     /// 「复制详情」用的纯文本。
@@ -623,8 +647,7 @@ public final class UninstallModel {
         }
         performRemoval(
             targets: selectedItems,
-            forceQuitRunningApp: forceQuitRunningApp,
-            appBodyAlreadyMoved: false
+            forceQuitRunningApp: forceQuitRunningApp
         )
     }
 
@@ -634,27 +657,30 @@ public final class UninstallModel {
         return !report.appMoved || !failedTargets.isEmpty
     }
 
-    /// 重试失败项：只重跑上次失败的关联文件，以及上次没移走的应用本体。
+    /// 重试上次失败或尚未执行的步骤。
     public func retryFailed() {
-        guard case .partialFailure = phase, let report else { return }
-        let needsAppBody = !report.appMoved
-        guard needsAppBody || !failedTargets.isEmpty else { return }
+        guard canRetryFailed, let report else { return }
+        if !report.appMoved, let reason = removalBlockReason {
+            lastActionError = reason
+            ToastManager.shared.error(reason)
+            return
+        }
         performRemoval(
             targets: failedTargets,
             forceQuitRunningApp: false,
-            appBodyAlreadyMoved: report.appMoved
+            continuing: report
         )
     }
 
     private func performRemoval(
         targets: [UninstallItem],
         forceQuitRunningApp: Bool,
-        appBodyAlreadyMoved: Bool
+        continuing previousReport: RemovalReport? = nil
     ) {
         report = nil
         lastActionError = nil
         currentRemovalItem = nil
-        failedTargets = []
+        let appBodyAlreadyMoved = previousReport?.appMoved == true
         let bodyStep = appBodyAlreadyMoved ? 0 : 1
         phase = .removing(progressDone: 0, progressTotal: targets.count + bodyStep)
 
@@ -678,10 +704,18 @@ public final class UninstallModel {
 
             // 1) 应用仍在运行？按用户在确认弹窗里的选择先退出（P0-4）。
             //    「请求退出」未在 2s 内退出则整单取消，不做静默强杀、也不删任何文件。
-            if !appBodyAlreadyMoved, self.isRunningCheck(app.bundleId) {
+            if !appBodyAlreadyMoved, !self.appPathMissing, self.isRunningCheck(app.bundleId) {
                 let quit = await quitHandler(app.bundleId, forceQuitRunningApp)
                 guard quit else {
-                    self.phase = .ready
+                    self.report = previousReport
+                    if let previousReport {
+                        self.phase = .partialFailure(
+                            trashed: previousReport.trashedCount,
+                            failures: previousReport.failures.map(\.summary)
+                        )
+                    } else {
+                        self.phase = .ready
+                    }
                     self.refreshRunningState()
                     let message = "「\(app.name)」仍在运行，已取消卸载。请先退出应用后再试。"
                     self.lastActionError = message
@@ -692,12 +726,12 @@ public final class UninstallModel {
             }
 
             var appMoved = appBodyAlreadyMoved
-            var appTrashURL: URL?
-            var trashLocations: [URL] = []
-            var trashedCount = 0
-            var trashedBytes: Int64 = 0
+            var appTrashURL = previousReport?.appTrashURL
+            var trashLocations = previousReport?.trashLocations ?? []
+            var trashedCount = previousReport?.trashedCount ?? 0
+            var trashedBytes = previousReport?.trashedBytes ?? 0
             var failures: [RemovalFailure] = []
-            var launchServices: LaunchServicesCleaner.Outcome?
+            var launchServices = previousReport?.launchServices
 
             // 2) 先移应用本体。只有系统真正接收（recycle 返回字典包含该 URL）才算成功；
             //    空字典/未抛错不再当成卸载成功（P0-2）。
@@ -712,7 +746,7 @@ public final class UninstallModel {
                     // 本体已不存在 == 已卸载（无需再移）
                     appMoved = true
                 } catch {
-                    failures.append(RemovalFailure(path: app.path, message: error.localizedDescription))
+                    failures.append(RemovalFailure(path: app.path, error: error))
                 }
                 if appMoved {
                     // 本体已离开原路径：必须立刻从 LaunchServices 注销，否则 Finder
@@ -730,7 +764,8 @@ public final class UninstallModel {
                 let result = await UninstallEngine.remove(
                     items: targets,
                     home: home,
-                    trash: itemTrashHandler
+                    trash: itemTrashHandler,
+                    permissionFallback: self.permissionFallback
                 ) { [weak self] event in
                     guard let self else { return }
                     switch event {
@@ -744,7 +779,7 @@ public final class UninstallModel {
                         break
                     }
                 }
-                trashedCount = result.trashed
+                trashedCount += result.trashed
                 trashedBytes += targets
                     .filter { result.trashedPaths.contains($0.url.path) }
                     .compactMap(\.byteSize)
@@ -755,13 +790,13 @@ public final class UninstallModel {
                 let failedPaths = Set(result.failed.map(\.path))
                 self.failedTargets = targets.filter { failedPaths.contains($0.url.path) }
             } else {
-                self.failedTargets = []
+                self.failedTargets = appMoved ? [] : targets
             }
 
             // 4) 结果如实上报：应用本体失败也算失败（即使关联文件没动）。
             self.currentRemovalItem = nil
             self.refreshRunningState()
-            let stillPresent = FileManager.default.fileExists(atPath: app.path)
+            let stillPresent = !self.appPathMissing
             let report = RemovalReport(
                 appName: app.name,
                 appPath: app.path,
@@ -797,9 +832,7 @@ public final class UninstallModel {
         if let onAppUninstalled {
             onAppUninstalled(appID)
         } else {
-            layoutStore.updateLayout { layout in
-                layout.removeApp(id: appID)
-            }
+            layoutStore.removeUninstalledApps([appID])
         }
     }
 

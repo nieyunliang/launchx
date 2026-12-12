@@ -95,23 +95,33 @@ struct UninstallModelLaunchServicesTests {
         return home
     }
 
-    private func makeApp(_ id: String = "sh.paseo.desktop") -> AppRecord {
-        AppRecord(
+    private func makeApp(in home: URL) throws -> AppRecord {
+        let id = "sh.paseo.desktop"
+        let url = home.appendingPathComponent("Paseo.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        return AppRecord(
             id: id,
             name: "Paseo",
             bundleName: "Paseo",
             bundleId: id,
             version: "0.18.2",
-            path: "/Applications/Paseo.app",
+            path: url.path,
             category: nil
         )
     }
 
-    /// 等待删除流程走完（不用固定超时把「机器忙」当成功能坏）。
-    private func waitForFinish(_ model: UninstallModel) async throws {
-        for _ in 0..<100 where !model.hasFinished {
-            try await Task.sleep(for: .milliseconds(30))
+    private func scanAndRemove(_ model: UninstallModel) async throws {
+        await withCheckedContinuation { continuation in
+            model.onScanFinished = { continuation.resume() }
+            model.startScan()
         }
+        model.onScanFinished = nil
+        try #require(model.canStartRemoval)
+        await withCheckedContinuation { continuation in
+            model.onRemovalFinished = { continuation.resume() }
+            model.removeChecked()
+        }
+        model.onRemovalFinished = nil
         #expect(model.hasFinished)
     }
 
@@ -122,11 +132,22 @@ struct UninstallModelLaunchServicesTests {
         let store = FileManager.default.temporaryDirectory
             .appendingPathComponent("LaunchXLSStore-\(UUID().uuidString)", isDirectory: true)
         let model = UninstallModel(
-            app: makeApp(),
+            app: try makeApp(in: home),
             layoutStore: LayoutStore(directory: store),
             homeDirectory: home,
             fullDiskAccessCheck: { _ in .granted },
-            appTrashHandler: { _ in URL(fileURLWithPath: "/tmp/.Trash/Paseo.app") },
+            itemTrashHandler: { urls in
+                try Dictionary(uniqueKeysWithValues: urls.map { url in
+                    let destination = home.appendingPathComponent("trashed-\(url.lastPathComponent)")
+                    try FileManager.default.moveItem(at: url, to: destination)
+                    return (url, destination)
+                })
+            },
+            appTrashHandler: { app in
+                let destination = home.appendingPathComponent("trashed-Paseo.app")
+                try FileManager.default.moveItem(at: URL(fileURLWithPath: app.path), to: destination)
+                return destination
+            },
             isRunningCheck: { _ in false },
             launchServicesUnregister: unregister
         )
@@ -144,15 +165,12 @@ struct UninstallModelLaunchServicesTests {
             try? FileManager.default.removeItem(at: store)
         }
 
-        model.startScan()
-        for _ in 0..<100 where model.phase != .ready {
-            try await Task.sleep(for: .milliseconds(30))
-        }
-        model.removeChecked()
-        try await waitForFinish(model)
+        try await scanAndRemove(model)
 
         // 注销用的是应用原路径，而不是废纸篓路径。
-        #expect(recorded.withLock { $0 } == ["/Applications/Paseo.app"])
+        #expect(model.phase == .done(trashed: 1))
+        #expect(model.appPathMissing)
+        #expect(recorded.withLock { $0 } == [model.app.path])
         #expect(model.report?.launchServices?.attemptedCount == 1)
         #expect(model.reportText.contains("系统记录"))
     }
@@ -169,7 +187,7 @@ struct UninstallModelLaunchServicesTests {
 
         let calls = Locked<Int>(0)
         let model = UninstallModel(
-            app: makeApp(),
+            app: try makeApp(in: home),
             layoutStore: LayoutStore(directory: store),
             homeDirectory: home,
             fullDiskAccessCheck: { _ in .granted },
@@ -181,12 +199,7 @@ struct UninstallModelLaunchServicesTests {
             }
         )
 
-        model.startScan()
-        for _ in 0..<100 where model.phase != .ready {
-            try await Task.sleep(for: .milliseconds(30))
-        }
-        model.removeChecked()
-        try await waitForFinish(model)
+        try await scanAndRemove(model)
 
         #expect(calls.withLock { $0 } == 0)
         #expect(model.report?.appMoved == false)

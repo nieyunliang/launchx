@@ -95,7 +95,7 @@ struct UninstallCategoryGroupView: View {
             return "系统/用户级自启项，删除后应用可能无法自动启动；默认不勾选"
         }
         if items.contains(where: \.requiresAdmin) {
-            return "含位于 /Library 的条目，移入废纸篓需要管理员权限，可能删除失败"
+            return "含位于 /Library 的条目，移入废纸篓时可能请求管理员授权"
         }
         return nil
     }

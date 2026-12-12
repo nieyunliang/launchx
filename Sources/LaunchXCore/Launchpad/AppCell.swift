@@ -267,7 +267,7 @@ struct AppCell: View {
             // 捏合会话的收尾手指（见 LaunchpadWindowController 的 tap 认领）：只收起面板。
             model.dismissWithoutLaunch()
         } else {
-            model.launch(appID: app.id)
+            model.launch(appID: app.id, allowPressAnimation: !reduceMotion)
         }
     }
 

@@ -264,6 +264,9 @@ struct AppIndexAndSyncTests {
         #expect(records[0].name == "First")
         #expect(records[0].category == "public.app-category.productivity")
         #expect(records[0].version == "2.0")
+        let bundle = dir.appendingPathComponent("First.app")
+        let dates = try bundle.resourceValues(forKeys: [.addedToDirectoryDateKey])
+        #expect(records[0].directoryAddedAt == dates.addedToDirectoryDate)
     }
 
     @Test func scanPicksUpAliasFiles() throws {
@@ -406,6 +409,33 @@ struct AppIndexAndSyncTests {
         #expect(AppIndex.displayName(infoPlist: [:], bundlePath: "/Applications/Fallback.app") == "Fallback")
     }
 
+    @Test func installHistoryMatchesIdentifierAndCurrentAppStoreReceipt() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LaunchXInstallHistory-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let receipt = dir.appendingPathComponent("Contents/_MASReceipt/receipt")
+        try FileManager.default.createDirectory(at: receipt.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        let older = Date(timeIntervalSince1970: 100)
+        let latest = Date(timeIntervalSince1970: 200)
+        let newer = Date(timeIntervalSince1970: 300)
+        let entries: [[String: Any]] = [
+            ["date": latest, "processName": "appstoreagent", "packageIdentifiers": ["store"]],
+            ["date": older, "processName": "appstoreagent", "packageIdentifiers": ["store"]],
+            ["date": latest, "processName": "Installer", "packageIdentifiers": ["pkg"]],
+            ["date": newer, "processName": "softwareupdated", "packageIdentifiers": ["store", "pkg"]],
+            ["date": newer, "processName": "Installer", "packageIdentifiers": ["pkg.helper"]]
+        ]
+        let data = try PropertyListSerialization.data(fromPropertyList: entries, format: .binary, options: 0)
+        let history = AppInstallHistory(data: data)
+        var storeApp = makeApp("store")
+        storeApp.path = dir.path
+        #expect(history.installedAt(for: storeApp, fileManager: .default) == nil)
+        try Data().write(to: receipt)
+        #expect(history.installedAt(for: storeApp, fileManager: .default) == latest)
+        #expect(history.installedAt(for: makeApp("pkg"), fileManager: .default) == latest)
+    }
+
     @Test func syncMergesNewAppsAsDirectPlacements() {
         var layout = LayoutSnapshot(pages: [PageRecord()])
         let scanned = [makeApp("a"), makeApp("b")]
@@ -483,6 +513,70 @@ struct AppIndexAndSyncTests {
 
 @MainActor
 struct SortSettingsMigrationTests {
+
+    @Test func newestInstalledUsesRecordedInstallBeforeDirectoryEstimate() {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LaunchXSort-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LayoutStore(directory: dir)
+        let recordedDate = Date(timeIntervalSince1970: 100)
+        var moved = makeApp("moved")
+        moved.installedAt = recordedDate
+        moved.directoryAddedAt = Date(timeIntervalSince1970: 300)
+        var copied = makeApp("copied")
+        copied.directoryAddedAt = Date(timeIntervalSince1970: 200)
+        var alias = makeApp("alias")
+        alias.isAlias = true
+        alias.directoryAddedAt = Date(timeIntervalSince1970: 400)
+        store.updateLayout { layout in
+            register([moved, copied, alias], into: &layout)
+            layout.apps["moved"]?.installedAt = nil
+            layout.pages = [PageRecord(items: [.app(id: "moved"), .app(id: "copied"), .app(id: "alias")])]
+            SyncEngine.merge(scanned: [moved, copied, alias], into: &layout, capacityPerPage: 35)
+        }
+
+        let reloaded = LayoutStore(directory: dir)
+        let preferences = PreferencesModel(store: reloaded)
+        preferences.applySortAscending(true)
+        preferences.applySortKey(.newestInstalled)
+        #expect(reloaded.state.layout.pages[0].items.compactMap(\.appID) == ["copied", "moved", "alias"])
+        #expect(reloaded.state.layout.apps["moved"]?.installedAt == recordedDate)
+        preferences.applySortKey(.newestFirst)
+        #expect(reloaded.state.layout.pages[0].items.compactMap(\.appID) == ["alias", "moved", "copied"])
+    }
+
+    @Test func newestAddedUsesDirectoryDatesAfterRescanOfExistingStore() {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LaunchXSort-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let initialStore = LayoutStore(directory: dir)
+        let scanDate = Date(timeIntervalSince1970: 1_000)
+        var alpha = makeApp("alpha", addedAt: scanDate)
+        let bravo = makeApp("bravo", addedAt: scanDate)
+        var charlie = makeApp("charlie", addedAt: scanDate)
+        initialStore.updateLayout { layout in
+            register([alpha, bravo, charlie], into: &layout)
+            layout.pages = [PageRecord(items: [.app(id: "alpha"), .app(id: "bravo"), .app(id: "charlie")])]
+        }
+
+        let store = LayoutStore(directory: dir)
+        alpha.directoryAddedAt = Date(timeIntervalSince1970: 500)
+        charlie.directoryAddedAt = Date(timeIntervalSince1970: 1_500)
+        store.updateLayout { layout in
+            SyncEngine.merge(scanned: [alpha, bravo, charlie], into: &layout, capacityPerPage: 35)
+        }
+        let preferences = PreferencesModel(store: store)
+        preferences.applySortAscending(true)
+        preferences.applySortKey(.newestFirst)
+
+        #expect(store.state.layout.pages[0].items.compactMap(\.appID) == ["charlie", "bravo", "alpha"])
+        #expect(store.state.layout.apps["charlie"]?.isNew == false)
+        #expect(store.state.layout.apps["charlie"]?.addedAt == scanDate)
+        let reloaded = LayoutStore(directory: dir)
+        #expect(reloaded.state.layout.apps["charlie"]?.directoryAddedAt == charlie.directoryAddedAt)
+        PreferencesModel(store: reloaded).applySortKey(.oldestFirst)
+        #expect(reloaded.state.layout.pages[0].items.compactMap(\.appID) == ["alpha", "bravo", "charlie"])
+    }
 
     @Test func defaultSettingsSortByCustom() throws {
         let settings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))

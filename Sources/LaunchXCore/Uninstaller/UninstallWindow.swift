@@ -425,11 +425,12 @@ public struct UninstallContentView: View {
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
             }
-            // 项目最大的安全优势（走废纸篓、可恢复）必须在成功页可见（P1-3）
-            Text("应用与关联文件都在废纸篓里，可以随时恢复。\n清倒废纸篓后才会真正释放空间。")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+            if let report = model.report, report.appTrashURL != nil || report.trashedCount > 0 {
+                Text("移入废纸篓的项目可以恢复。\n清倒废纸篓后才会释放空间。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
             Spacer()
         }
         .padding(24)
@@ -469,6 +470,21 @@ public struct UninstallContentView: View {
                     Text(partialSummaryText(report))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
+                    if model.hasAppTrashPermissionFailure {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("如果 macOS 仍拒绝回收，可检查「隐私与安全性」中的 App 管理权限。点「重试失败项」会继续处理本次勾选的项目，并在需要时请求管理员授权。")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                            Button("打开应用管理设置") {
+                                NSWorkspace.shared.open(
+                                    URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AppBundles")!
+                                )
+                            }
+                        }
+                    }
+                    if let error = model.lastActionError {
+                        errorRow(error)
+                    }
                     ForEach(model.failureGroups) { group in
                         VStack(alignment: .leading, spacing: 4) {
                             Text("\(group.reason.rawValue)（\(group.failures.count) 项）")
@@ -535,7 +551,7 @@ public struct UninstallContentView: View {
                 }
             }
         case .removing:
-            Text("正在删除，无法取消")
+            Text("正在移入废纸篓。如有系统授权提示，请完成验证。")
                 .foregroundStyle(.secondary)
         case .done:
             if let bytes = model.report?.trashedBytes,

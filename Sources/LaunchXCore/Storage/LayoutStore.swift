@@ -199,6 +199,11 @@ public final class LayoutStore {
         persist()
     }
 
+    func removeUninstalledApps(_ appIDs: [String]) {
+        let capacity = state.settings.gridDensity.capacity
+        updateLayout { $0.removeUninstalledApps(appIDs, capacityPerPage: capacity) }
+    }
+
     /// 修改设置，落盘。
     public func updateSettings(_ mutate: (inout AppSettings) -> Void) {
         updateSettingsInMemory(mutate)

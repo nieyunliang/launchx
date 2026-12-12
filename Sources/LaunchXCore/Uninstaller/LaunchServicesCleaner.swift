@@ -57,21 +57,117 @@ public enum LaunchServicesCleaner {
     /// 执行命令的实现（path, args）→ 失败时抛错。抽出来便于单测。
     public typealias Runner = @Sendable (URL, [String]) throws -> Void
 
+    /// 执行命令并返回 stdout 的实现（用于读取 `lsregister -dump`）。
+    public typealias OutputRunner = @Sendable (URL, [String]) throws -> String
+
+    /// 从 `lsregister -dump` 输出里解析出某个 bundleId 登记的全部路径。
+    ///
+    /// 为什么需要它：`lsregister -u` 只认**注册时的那条路径**。用户在 DMG 里直接运行
+    /// 应用时，登记的是 `/Volumes/Foo/Foo.app`；之后应用被拖进 `/Applications` 再删除，
+    /// 用 `/Applications/Foo.app` 去注销会返回 -10814（路径不可扫描）而**静默失败**，
+    /// 幽灵记录就永久留下。实测：`lsregister -u /Applications/CC\ Switch.app` 失败，
+    /// 换成登记时的 `/Volumes/CC Switch/CC Switch.app` 才成功清零。
+    ///
+    /// dump 是「块」结构：每块由 `---...---` 分隔，块内 `path:` 与 `identifier:` 各一行。
+    /// 只取 identifier 完全相等（或 `identifier.` 前缀，覆盖 helper 子记录）的块。
+    public static func registeredPaths(
+        forBundleID bundleID: String,
+        dumpOutput: String
+    ) -> [String] {
+        let target = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return [] }
+        var paths: [String] = []
+        var seen = Set<String>()
+        var currentPath: String?
+        var currentID: String?
+
+        func flush() {
+            defer {
+                currentPath = nil
+                currentID = nil
+            }
+            guard let path = currentPath, let id = currentID else { return }
+            guard id == target || id.hasPrefix(target + ".") else { return }
+            guard seen.insert(path).inserted else { return }
+            paths.append(path)
+        }
+
+        for rawLine in dumpOutput.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine)
+            if line.hasPrefix("-----") {
+                flush()
+                continue
+            }
+            // 块内字段形如 "path:                       /Applications/Foo.app (0x1234)"
+            // 只认行首（不缩进）的字段，避免误读 infoDictionary 里的同名键。
+            guard !line.hasPrefix(" "), !line.hasPrefix("\t") else { continue }
+            if line.hasPrefix("path:") {
+                currentPath = fieldValue(line, key: "path:")
+                // 去掉尾部的 " (0x1234)" 注册句柄
+                if let value = currentPath, let range = value.range(of: " (0x", options: .backwards) {
+                    currentPath = String(value[value.startIndex..<range.lowerBound])
+                }
+            } else if line.hasPrefix("identifier:") {
+                currentID = fieldValue(line, key: "identifier:")
+            }
+        }
+        flush()
+        return paths
+    }
+
+    /// 取 `key` 之后的值并裁掉首尾空白。
+    static func fieldValue(_ line: String, key: String) -> String? {
+        guard line.hasPrefix(key) else { return nil }
+        let value = String(line.dropFirst(key.count)).trimmingCharacters(in: .whitespaces)
+        return value.isEmpty ? nil : value
+    }
+
+    /// 读取 `lsregister -dump` 全文（生产路径）。
+    public static let defaultDump: OutputRunner = { tool, arguments in
+        let process = Process()
+        process.executableURL = tool
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = Pipe()  // dump 的 stderr 噪音不参与解析
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
     /// 注销某个应用的 LaunchServices 注册项。
     ///
     /// - Parameter appPath: 应用 bundle 的**原始**路径（移入废纸篓前的位置）。
     ///   必须用原路径：LaunchServices 里登记的就是它，废纸篓里的新路径是新注册项。
+    /// - Parameter bundleID: 已知的 bundleId。传入后会额外从 `lsregister -dump`
+    ///   反查**真实登记路径**（可能是 DMG 卷路径），补上 `appPath` 猜不到的那些。
     /// - Parameter registrarAvailable: 工具存在性探测（测试可注入）。
     /// - Parameter run: 命令执行实现。
     /// - Returns: 注销结果。工具不存在/路径为空时返回空结果，不抛错。
     @discardableResult
     public static func unregister(
         appPath: String,
+        bundleID: String? = nil,
         registrarExists: (URL) -> Bool = { FileManager.default.isExecutableFile(atPath: $0.path) },
-        run: Runner? = nil
+        run: Runner? = nil,
+        dump: OutputRunner? = nil
     ) -> Outcome {
         let execute: Runner = run ?? Self.defaultRun
-        let paths = registrationPaths(forAppAt: appPath)
+        var paths = registrationPaths(forAppAt: appPath)
+
+        // 补上真实登记路径：DMG 里运行过的应用登记在 /Volumes/...，
+        // 只按 appPath 注销会静默失败并留下幽灵记录。
+        if let bundleID, !bundleID.isEmpty, registrarExists(registrarURL) {
+            let dumpRunner = dump ?? Self.defaultDump
+            if let output = try? dumpRunner(registrarURL, ["-dump"]) {
+                for registered in registeredPaths(forBundleID: bundleID, dumpOutput: output)
+                where !paths.contains(registered) {
+                    paths.append(registered)
+                }
+            }
+        }
+
         guard !paths.isEmpty else {
             return Outcome(attemptedPaths: [], failed: [])
         }

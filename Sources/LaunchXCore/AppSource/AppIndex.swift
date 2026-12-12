@@ -70,6 +70,10 @@ public enum AppIndex {
                 incompleteBundles: &incompleteBundles
             )
         }
+        let installHistory = AppInstallHistory(fileManager: fileManager)
+        for index in records.indices {
+            records[index].installedAt = installHistory.installedAt(for: records[index], fileManager: fileManager)
+        }
         return ScanDiagnostics(
             records: records,
             failedDirectories: failedDirectories,
@@ -138,7 +142,8 @@ public enum AppIndex {
                     // 替身文件：保留原名，启动交给 Finder 解析目标
                     record = parseAliasFile(at: url, now: now)
                 }
-                guard let record, seen.insert(record.id).inserted else { continue }
+                guard var record, seen.insert(record.id).inserted else { continue }
+                record.directoryAddedAt = (try? url.resourceValues(forKeys: [.addedToDirectoryDateKey]))?.addedToDirectoryDate
                 records.append(record)
             } else {
                 // 非应用条目：真实子目录（不跟符号链接，防环）且未超深度上限才下钻
@@ -338,9 +343,18 @@ public enum SyncEngine {
         public var addedAppIDs: [String]
         /// 被移除的应用 id。
         public var removedAppIDs: [String]
-        public init(addedAppIDs: [String], removedAppIDs: [String]) {
+        /// 本次扫描首次判定缺失、进入宽限期的应用 id。
+        /// 调用方应据此安排一次延迟复查（见 `LaunchpadModel.scheduleVanishedRecheck`），
+        /// 复查仍不存在就立即移除——用户不该为了清掉一个已卸载的格子去手动重扫。
+        public var pendingRemovalIDs: [String]
+        public init(
+            addedAppIDs: [String],
+            removedAppIDs: [String],
+            pendingRemovalIDs: [String] = []
+        ) {
             self.addedAppIDs = addedAppIDs
             self.removedAppIDs = removedAppIDs
+            self.pendingRemovalIDs = pendingRemovalIDs
         }
     }
 
@@ -361,10 +375,10 @@ public enum SyncEngine {
     ) -> Result {
         var added: [String] = []
         var removed: [String] = []
+        var pendingRemoval: [String] = []
 
         let scannedByID = Dictionary(uniqueKeysWithValues: scanned.map { ($0.id, $0) })
         let scannedIDs = Set(scannedByID.keys)
-        let unreadable = unreadablePrefixes.filter { !$0.isEmpty }
 
         // 1. 移除已消失的应用（路径不存在且不在扫描集合）。
         //    宽限：安装/更新替换 bundle、外置卷瞬时不可用、TCC 抖动时，单次扫描缺失只做标记，
@@ -377,27 +391,23 @@ public enum SyncEngine {
         candidates.append(contentsOf: layout.apps.keys
             .filter { !scannedIDs.contains($0) && !placedSet.contains($0) }
             .sorted())
-        for appID in candidates {
+        var examined: Set<String> = []
+        for appID in candidates where examined.insert(appID).inserted {
             guard let existing = layout.apps[appID], !existing.isAlias else { continue }
-            // 1a. 来源目录整体读不到：不是「应用被卸载」，跳过且保留已有缺失计数
-            //     （该目录恢复可读后再按正常路径判定）。
-            if Self.isUnderUnreadableDirectory(existing.path, prefixes: unreadable) { continue }
-            // 1b. 未摆放项（隐藏/恢复默认布局后仅存注册表）：只有文件真的不存在才算消失，
-            //     避免把「来源被临时关闭 / 目录未挂载」这类扫描不到但文件仍在的情况误删。
-            if !placedSet.contains(appID),
-               !existing.path.isEmpty,
-               FileManager.default.fileExists(atPath: existing.path) {
-                continue
-            }
+            guard Self.isConfirmedVanished(path: existing.path, underUnreadablePrefixes: unreadablePrefixes)
+            else { continue }
             var record = existing
             record.missingScans += 1
             if record.missingScans >= 2 {
-                layout.removeApp(id: appID)
                 removed.append(appID)
             } else {
                 layout.apps[appID] = record
+                // 首次判定缺失：交给调用方安排一次延迟复查。复查由程序自己发起，
+                // 不需要用户重启或手动重扫——「已卸载的格子还留在网格上」不该靠人处理。
+                pendingRemoval.append(appID)
             }
         }
+        layout.removeUninstalledApps(removed, capacityPerPage: capacityPerPage)
 
         // 2. 刷新在册应用元数据（保留用户字段：name 改名 / hidden / isNew / 使用统计）
         for (id, scannedRecord) in scannedByID {
@@ -407,6 +417,12 @@ public enum SyncEngine {
                 existing.bundleId = scannedRecord.bundleId
                 existing.version = scannedRecord.version
                 existing.category = scannedRecord.category
+                if let directoryAddedAt = scannedRecord.directoryAddedAt {
+                    existing.directoryAddedAt = directoryAddedAt
+                } else if existing.path != scannedRecord.path {
+                    existing.directoryAddedAt = nil
+                }
+                existing.installedAt = scannedRecord.installedAt
                 existing.path = scannedRecord.path
                 // 用户未改名时跟随系统名（name == 旧 bundleName 视为未改名）
                 if existing.name == oldBundleName || existing.name.isEmpty {
@@ -440,7 +456,7 @@ public enum SyncEngine {
         }
 
         layout.removeEmptyPages()
-        return Result(addedAppIDs: added, removedAppIDs: removed)
+        return Result(addedAppIDs: added, removedAppIDs: removed, pendingRemovalIDs: pendingRemoval)
     }
 
     /// 应用路径是否落在本次扫描失败的目录下（前缀按目录边界匹配：
@@ -449,5 +465,33 @@ public enum SyncEngine {
         // 目录边界语义收敛在 PathBoundary（设置页的来源影响统计复用同一实现），
         // 顺带修掉「来源目录以 / 结尾」与「来源为根目录」两种拼前缀的错判。
         PathBoundary.isInsideAny(path, directories: prefixes)
+    }
+
+    /// 该记录是否**确实已从磁盘消失**（可以立刻移除，不必等第二次扫描）。
+    ///
+    /// 与「暂时扫不到」严格区分，这是自动清理的安全边界：
+    /// - 替身条目不走这条路径（由扫描结果决定，见 merge 的 isAlias 跳过）；
+    /// - 路径为空（畸形记录）不判定，宁可留着让用户自己处理；
+    /// - 落在本次读取失败的来源目录下（外置卷未挂载 / TCC 拒绝）不判定——
+    ///   那是「看不见」，不是「被删了」，误删会永久丢掉用户排列；
+    /// - `/Volumes` 下的应用要求所在卷仍然挂载且可读。
+    /// - 只有文件系统明确报告路径不存在才算确认。
+    ///
+    /// 命中后调用方可以立即移除并做卸载收尾（注销 LaunchServices、清理残留），
+    /// 不需要用户重启或手动重扫。
+    public static func isConfirmedVanished(
+        path: String,
+        underUnreadablePrefixes prefixes: [String] = [],
+        fileManager: FileManager = .default
+    ) -> Bool {
+        guard path.hasPrefix("/"), !isUnderUnreadableDirectory(path, prefixes: prefixes) else { return false }
+        let components = URL(fileURLWithPath: path).pathComponents
+        if components.count > 2, components[1] == "Volumes" {
+            let volume = URL(fileURLWithPath: "/Volumes", isDirectory: true)
+                .appendingPathComponent(components[2], isDirectory: true)
+            guard (try? volume.resourceValues(forKeys: [.isVolumeKey]))?.isVolume == true,
+                  fileManager.isReadableFile(atPath: volume.path) else { return false }
+        }
+        return FinderActions.isPathMissing(path)
     }
 }

@@ -15,6 +15,8 @@ public enum FinderActionError: LocalizedError {
     /// 系统未真正接收回收请求（recycle 返回字典里没有该 URL）。见 P0-2：
     /// 「没抛错」不等于「已移入废纸篓」，拿空字典当成功会虚报卸载。
     case trashRejected(String)
+    case trashAuthorizationCancelled
+    case authorizedTrashFailed(String)
 
     public var errorDescription: String? {
         switch self {
@@ -28,6 +30,10 @@ public enum FinderActionError: LocalizedError {
             return "未找到应用：\(path)"
         case .trashRejected(let path):
             return "未能移到废纸篓（系统未接收，可能没有权限或文件正被占用）：\(path)"
+        case .trashAuthorizationCancelled:
+            return "已取消管理员授权"
+        case .authorizedTrashFailed(let message):
+            return "授权回收失败：\(message)"
         }
     }
 
@@ -35,6 +41,22 @@ public enum FinderActionError: LocalizedError {
     public var isPathMissing: Bool {
         if case .pathMissing = self { return true }
         return false
+    }
+
+    static func isTrashPermissionError(_ error: NSError) -> Bool {
+        if error.domain == NSCocoaErrorDomain,
+           [CocoaError.fileReadNoPermission.rawValue, CocoaError.fileWriteNoPermission.rawValue].contains(error.code) {
+            return true
+        }
+        if error.domain == NSPOSIXErrorDomain, [Int(EACCES), Int(EPERM)].contains(error.code) {
+            return true
+        }
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError,
+           isTrashPermissionError(underlying) {
+            return true
+        }
+        let underlyingErrors = error.userInfo[NSMultipleUnderlyingErrorsKey] as? [NSError] ?? []
+        return underlyingErrors.contains(where: isTrashPermissionError)
     }
 }
 
@@ -219,18 +241,35 @@ public enum FinderActions {
     /// 把应用本体移到废纸篓，返回废纸篓内的新位置。
     /// 只有系统真正接收才算成功；未被接收一律抛错（调用方按失败处理）。
     public static func recycleApp(_ entry: AppRecord) async throws -> URL {
-        guard FileManager.default.fileExists(atPath: entry.path) else {
+        try await recycleApp(entry, permissionFallback: nil)
+    }
+
+    static func recycleApp(
+        _ entry: AppRecord,
+        systemTrash: UninstallEngine.TrashHandler = UninstallEngine.systemTrash,
+        permissionFallback: UninstallEngine.TrashHandler?
+    ) async throws -> URL {
+        guard !isPathMissing(entry.path) else {
             throw FinderActionError.pathMissing(entry.path)
         }
         let url = URL(fileURLWithPath: entry.path)
-        // SDK 各版本返回可选性不同，显式标注后交给校验函数
-        let trashed: [URL: URL]? = try await NSWorkspace.shared.recycle([url])
-        let verified = try verifiedTrashResult(trashed, requested: [url])
-        guard let destination = verified[url] else {
-            // verifiedTrashResult 已保证存在；保留兜底避免强制解包
-            throw FinderActionError.trashRejected(url.path)
+        do {
+            let trashed = try await systemTrash([url])
+            guard let destination = trashed[url] else { throw FinderActionError.trashRejected(url.path) }
+            return destination
+        } catch where permissionFallback != nil && FinderActionError.isTrashPermissionError(error as NSError) {
+            if isPathMissing(entry.path) { throw FinderActionError.pathMissing(entry.path) }
+            guard let permissionFallback, UninstallEligibility.blockReason(for: entry) == nil else { throw error }
+            let moved = try await permissionFallback([url])
+            guard let destination = moved[url] else { throw error }
+            return destination
         }
-        return destination
+    }
+
+    /// 只有明确不存在才允许卸载器跳过本体。权限错误和断链仍需交给回收站处理。
+    nonisolated static func isPathMissing(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == -1 && (errno == ENOENT || errno == ENOTDIR)
     }
 
     /// 移到废纸篓（确认弹窗由调用方 UI 负责）。返回实际移除的 URL。

@@ -343,6 +343,99 @@ struct UninstallRemovalFlowTests {
         #expect(model.report?.appConclusionText.contains("废纸篓") == true)
     }
 
+    @Test(arguments: [false, true])
+    func completesConfirmedUninstallAfterAuthorization(cancelAuthorization: Bool) async throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let store = try makeStore()
+        let app = makeApp(home: home)
+        let recorder = UXTrashStub()
+        let trash = home.appendingPathComponent("Trash", isDirectory: true)
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: false)
+        let model = readyModel(
+            home: home,
+            store: store,
+            app: app,
+            recorder: recorder,
+            appTrash: { entry in
+                try await FinderActions.recycleApp(
+                    entry,
+                    systemTrash: { _ in throw CocoaError(.fileWriteNoPermission) },
+                    permissionFallback: { urls in
+                        #expect(urls.map(\.path) == [entry.path])
+                        if cancelAuthorization { throw FinderActionError.trashAuthorizationCancelled }
+                        return try AuthorizedTrash.move(urls, trash: trash, requestAuthorization: false)
+                    }
+                )
+            }
+        )
+        stageReady(model, home: home)
+        let selected = model.selectedItems.map(\.url)
+        #expect(!selected.isEmpty)
+
+        await awaitRemovalCompletion(model)
+        if cancelAuthorization {
+            #expect(model.report?.appStillPresent == true)
+            #expect(model.report?.failures.first?.message == "已取消管理员授权")
+            #expect(recorder.calledURLs.isEmpty)
+        } else {
+            #expect(model.phase == .done(trashed: selected.count))
+            #expect(model.report?.appStillPresent == false)
+            #expect(recorder.calledURLs == selected)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func retryAfterPermissionDeniedProcessesOriginalSelection(movedInFinder: Bool) async throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let store = try makeStore()
+        let app = makeApp(home: home)
+        let recorder = UXTrashStub()
+        let destination = home.appendingPathComponent("Trash/Demo.app")
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var attempts = 0
+        let model = readyModel(
+            home: home,
+            store: store,
+            app: app,
+            recorder: recorder,
+            appTrash: { entry in
+                attempts += 1
+                if attempts == 1 {
+                    throw NSError(domain: NSCocoaErrorDomain, code: CocoaError.fileWriteNoPermission.rawValue,
+                                  userInfo: [NSLocalizedDescriptionKey: "Localised error without a permission keyword"])
+                }
+                if movedInFinder {
+                    return try await FinderActions.recycleApp(entry)
+                }
+                try FileManager.default.moveItem(at: URL(fileURLWithPath: entry.path), to: destination)
+                return destination
+            }
+        )
+        stageReady(model, home: home)
+        let originalSelection = model.selectedItems.map(\.url)
+        #expect(!originalSelection.isEmpty)
+
+        await awaitRemovalCompletion(model)
+        #expect(model.hasAppTrashPermissionFailure)
+        #expect(recorder.calledURLs.isEmpty)
+        guard model.canRetryFailed else {
+            Issue.record("本体回收失败后应允许重试")
+            return
+        }
+        if movedInFinder {
+            try FileManager.default.moveItem(at: URL(fileURLWithPath: app.path), to: destination)
+        }
+
+        await awaitRemovalCompletion(model, retry: true)
+        #expect(attempts == 2)
+        #expect(recorder.calledURLs == originalSelection)
+        #expect(model.phase == .done(trashed: originalSelection.count))
+        #expect(model.report?.appStillPresent == false)
+        #expect(model.report?.appTrashURL == (movedInFinder ? nil : destination))
+    }
+
     @Test func politeQuitTimeoutCancelsWithoutDeleting() async throws {
         let home = try makeHome()
         defer { try? FileManager.default.removeItem(at: home) }
@@ -747,6 +840,51 @@ struct UninstallEntryGuardTests {
         #expect(!model.selectedAppIDs.contains(a.id))
         #expect(model.selectedAppIDs.contains(b.id))
         ToastManager.shared.dismissAll()
+    }
+
+    @Test func uninstallFillsPagesInOrderAndClampsTheCurrentPage() {
+        let (store, model) = makeModel()
+        store.updateSettings { $0.gridDensity = GridDensity(columns: 2, rows: 1) }
+        let apps = ["a", "b", "c", "d", "e"].map {
+            app(id: $0, bundleId: "dev.\($0)", path: "/Applications/\($0).app")
+        }
+        let folder = FolderRecord(name: "文件夹", appIDs: ["c"])
+        store.updateLayout { layout in
+            layout.apps = Dictionary(uniqueKeysWithValues: apps.map { ($0.id, $0) })
+            layout.pages = [
+                PageRecord(items: [.app(id: "a"), .app(id: "b")]),
+                PageRecord(items: [.folder(folder), .app(id: "d")]),
+                PageRecord(items: [.app(id: "e")]),
+            ]
+        }
+        model.currentPage = 2
+        let originalPageIDs = model.layout.pages.map(\.id)
+
+        model.appDidGetUninstalled(appID: "a")
+
+        #expect(model.layout.pages.map(\.items) == [
+            [.app(id: "b"), .folder(folder)],
+            [.app(id: "d"), .app(id: "e")],
+        ])
+        #expect(model.layout.pages.map(\.id) == Array(originalPageIDs.prefix(2)))
+        #expect(model.currentPage == 1)
+    }
+
+    @Test func uninstallInsideNonemptyFolderKeepsPageBreaks() {
+        let (store, model) = makeModel()
+        let folder = FolderRecord(name: "文件夹", appIDs: ["a", "b"])
+        let nextPage = PageRecord(items: [.app(id: "c")])
+        store.updateLayout { layout in
+            for id in ["a", "b", "c"] {
+                layout.apps[id] = app(id: id, bundleId: "dev.\(id)", path: "/Applications/\(id).app")
+            }
+            layout.pages = [PageRecord(items: [.folder(folder)]), nextPage]
+        }
+
+        model.appDidGetUninstalled(appID: "a")
+
+        #expect(model.layout.pages.last == nextPage)
+        #expect(model.layout.folderLocation(of: "b")?.folder.appIDs == ["b"])
     }
 }
 

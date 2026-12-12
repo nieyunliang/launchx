@@ -222,6 +222,43 @@ struct UninstallEngineTests {
         #expect(result.failed.count == 1)
         #expect(result.failed.first?.path == throwing.path)
     }
+
+    @Test func batchesPermissionFailuresAndPreservesOtherFailures() async throws {
+        let dir = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let trash = dir.appendingPathComponent("Trash", isDirectory: true)
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: false)
+        let first = dir.appendingPathComponent("企业微信 '测试' $HOME.app")
+        let second = dir.appendingPathComponent("第二项")
+        let rejected = dir.appendingPathComponent("其他错误")
+        let urls = [first, second, rejected]
+        for url in urls { try Data(url.lastPathComponent.utf8).write(to: url) }
+
+        let result = await UninstallEngine.remove(
+            items: urls.map { UninstallItem(url: $0, category: .caches, byteSize: nil) },
+            home: dir,
+            trash: { urls in
+                if urls.contains(rejected) { throw StubError.recycleFailed }
+                throw CocoaError(.fileWriteNoPermission)
+            },
+            permissionFallback: { urls in
+                #expect(urls == [first, second])
+                return try AuthorizedTrash.move(urls, trash: trash, requestAuthorization: false)
+            },
+            onEvent: { _ in }
+        )
+
+        #expect(result.trashed == 2)
+        #expect(result.failed.map(\.path) == [rejected.path])
+        #expect(FileManager.default.fileExists(atPath: rejected.path))
+        let contents = try FileManager.default.contentsOfDirectory(
+            at: trash, includingPropertiesForKeys: nil
+        )
+        #expect(contents.count == 1)
+        let folder = try #require(contents.first)
+        #expect(try Data(contentsOf: folder.appendingPathComponent(first.lastPathComponent)) == Data(first.lastPathComponent.utf8))
+        #expect(try Data(contentsOf: folder.appendingPathComponent(second.lastPathComponent)) == Data(second.lastPathComponent.utf8))
+    }
 }
 
 // MARK: - 唤起入口保底（P1-11，设置侧）
