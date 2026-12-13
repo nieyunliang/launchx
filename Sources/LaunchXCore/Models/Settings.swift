@@ -266,7 +266,7 @@ public struct AppSettings: Codable, Hashable, Sendable {
         hideAppNames = c.tolerant(Bool.self, forKey: .hideAppNames, default: false)
         closeDelay = c.tolerant(CloseDelay.self, forKey: .closeDelay, default: .s1)
         screenPosition = c.tolerant(ScreenPosition.self, forKey: .screenPosition, default: .active)
-        appIconTheme = c.tolerant(AppIconTheme.self, forKey: .appIconTheme, default: .brand)
+        appIconTheme = c.tolerant(AppIconTheme.self, forKey: .appIconTheme, default: .rocket)
         // 默认自由摆放：与拖拽整理（dragAllowed 要求 .custom）保持一致，首次安装即可直接拖动。
         activeSortKey = c.tolerant(SortKey.self, forKey: .activeSortKey, default: .custom)
         sortAscending = c.tolerant(Bool.self, forKey: .sortAscending, default: false)
@@ -292,7 +292,7 @@ public struct AppSettings: Codable, Hashable, Sendable {
         hideAppNames: Bool = false,
         closeDelay: CloseDelay = .s1,
         screenPosition: ScreenPosition = .active,
-        appIconTheme: AppIconTheme = .brand,
+        appIconTheme: AppIconTheme = .rocket,
         activeSortKey: SortKey = .custom,
         sortAscending: Bool = false,
         onboardingCompleted: Bool = false,
