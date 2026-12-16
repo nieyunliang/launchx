@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import SwiftUI
 import Testing
 @testable import LaunchXCore
 
@@ -37,13 +38,13 @@ struct PinchGestureTests {
 // MARK: - 捏合手势的视觉进度（回归：收起闪烁、不抬手反向闪烁）
 
 /// 视觉过渡进度口径为 0=收起、1=展开（内容视图 transitionProgress）。
-/// 映射 = 会话起点可见性 + 有符号进度（张开为正、捏合为负），钳制 0...1：
+/// 映射 = 会话起点可见性 + 有符号进度（收拢为正、张开为负），钳制 0...1：
 /// - 收起会话识别瞬间保持展开态（不闪烁到 0）；
 /// - 会话中途反向（不抬手捏合后再张开）过零天然连续，不弹回起点再塌缩。
 @Suite
 struct PinchVisualProgressTests {
 
-    /// 展开会话（起点收起）：张开正进度从 0 生长；中途捏合钳在收起态 0。
+    /// 展开会话（起点收起）：收拢正进度从 0 生长；反向张开过零后钳在收起态 0。
     @Test func expandingSessionGrowsFromZero() {
         #expect(LaunchpadWindowController.pinchVisualProgress(startVisible: false, signedProgress: 0) == 0)
         #expect(LaunchpadWindowController.pinchVisualProgress(startVisible: false, signedProgress: 0.4) == 0.4)
@@ -51,7 +52,7 @@ struct PinchVisualProgressTests {
         #expect(LaunchpadWindowController.pinchVisualProgress(startVisible: false, signedProgress: -0.4) == 0)
     }
 
-    /// 收起会话（起点展开）：捏合从 1 收缩；中途张开平滑回满后钳在 1。
+    /// 收起会话（起点展开）：张开从 1 收缩；反向收拢平滑回满后钳在 1。
     @Test func collapsingSessionShrinksFromOne() {
         #expect(LaunchpadWindowController.pinchVisualProgress(startVisible: true, signedProgress: 0) == 1)
         #expect(LaunchpadWindowController.pinchVisualProgress(startVisible: true, signedProgress: -0.4) == 0.6)
@@ -124,6 +125,49 @@ struct PinchCommitDecisionTests {
     }
 }
 
+struct PinchSettleTests {
+    private func initial(_ current: Double?, _ visible: Bool, _ velocity: Double,
+                         cancelled: Bool = false, reduced: Bool = false) -> Double {
+        LaunchpadWindowController.pinchInitialVelocity(
+            current: current, targetVisible: visible, velocity: velocity,
+            cancelled: cancelled, reduceMotion: reduced
+        )
+    }
+
+    @Test func followsRemainingDistanceInEitherDirection() {
+        #expect(initial(0.25, true, 3) == 4)
+        #expect(initial(0.75, false, -3) == 4)
+        #expect(initial(0.25, false, -1) == 4)
+        #expect(initial(0.75, true, 1) == 4)
+        #expect(initial(0.75, true, 9) == 8)
+        #expect(initial(0.25, false, -9) == 8)
+    }
+
+    @Test func fallsBackToOriginalTransition() {
+        for p: Double? in [nil, 0, 1, .nan, .infinity, -.infinity] {
+            #expect(initial(p, true, 1) == 0)
+            #expect(initial(p, false, -1) == 0)
+        }
+        #expect(initial(0.98, true, 1) == 0)
+        #expect(initial(0.02, false, -1) == 0)
+        #expect(initial(0.5, true, -1) == 0)
+        #expect(initial(0.5, false, 1) == 0)
+        #expect(initial(0.5, true, .infinity) == 0)
+        #expect(initial(0.5, true, .nan) == 0)
+        #expect(initial(0.5, true, 1, cancelled: true) == 0)
+        #expect(initial(0.5, true, 1, reduced: true) == 0)
+    }
+
+    @MainActor @Test func springIsNearTargetAtHideDeadline() {
+        let spring = Spring(duration: MotionPreference.standard.transitionDuration, bounce: MotionPreference.panelBounce)
+        for speed in [0.0, 4.0, 8.0] {
+            let value = spring.value(target: 1.0, initialVelocity: speed,
+                                     time: LaunchpadWindowController.hideSettleDelay)
+            #expect(abs(value - 1) < 0.005)
+        }
+    }
+}
+
 @MainActor
 struct PinchCloseSessionTests {
 
@@ -132,12 +176,10 @@ struct PinchCloseSessionTests {
             .appendingPathComponent("LaunchXPinch-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let store = LayoutStore(directory: dir)
-        // 回退路径会经 targetScreen() 安排壁纸刷新：测试进程未创建 NSApp，
-        // 「激活屏」档位会隐式解包 NSApp.keyWindow 而崩溃，固定为「主屏」档；
-        // 同时关闭模糊壁纸，回退后走轻量分支，不做屏幕捕获。
+        // 回退路径会经 targetScreen() 定位屏幕：测试进程未创建 NSApp，
+        // 「激活屏」档位会隐式解包 NSApp.keyWindow 而崩溃，固定为「主屏」档。
         store.updateSettings {
             $0.screenPosition = .main
-            $0.blurWallpaper = false
         }
         let model = LaunchpadModel(store: store)
         return (LaunchpadWindowController(model: model), model, dir)
@@ -184,40 +226,50 @@ struct PinchCloseSessionTests {
         #expect(model.pinchTransitionProgress == nil)
     }
 
-    /// 设备停止收尾序列（积压 changed 在前、cancelled 收尾）送入控制器后，
-    /// 面板回到起点、跟手态完全退出——不得残留 isPinchInteracting。
-    /// 反例（旧顺序 cancelled → changed）会让孤立的 changed 开启新会话卡住。
+    /// 已投递的跟手会话在停机时回退；没有 began 的迟到 changed 不得重开。
     @Test func deviceShutdownSequenceLeavesNoStuckSession() throws {
         let (controller, model, dir) = try makeController()
         defer { try? FileManager.default.removeItem(at: dir) }
         model.show()
         controller.handlePinchGesture(PinchGestureEvent(phase: .began, signedProgress: 0))
         controller.handlePinchGesture(PinchGestureEvent(phase: .changed, signedProgress: -0.2))
-        // stopDevice 的收尾：邮箱积压的 changed，然后 abort 的 cancelled
-        controller.handlePinchGesture(PinchGestureEvent(phase: .changed, signedProgress: -0.3))
         controller.handlePinchGesture(PinchGestureEvent(phase: .cancelled, signedProgress: -0.3))
         #expect(model.isVisible)
         #expect(model.pinchTransitionProgress == nil)
         #expect(!model.isPinchInteracting, "收尾后不得残留跟手态")
 
-        // 对照：旧顺序（cancelled 先到、晚到的 changed 后到）会重开会话并卡住
         controller.handlePinchGesture(PinchGestureEvent(phase: .changed, signedProgress: -0.3))
-        #expect(model.isPinchInteracting, "孤立 changed 确实会开启会话——收尾顺序必须保证它不晚于 cancelled")
+        #expect(!model.isPinchInteracting)
+        #expect(model.pinchTransitionProgress == nil)
+    }
+
+    @Test func shortcutToggleInvalidatesInFlightPinch() throws {
+        let (controller, model, dir) = try makeController()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        model.show()
+        controller.handlePinchGesture(PinchGestureEvent(phase: .began, signedProgress: 0))
+        controller.handlePinchGesture(PinchGestureEvent(phase: .changed, signedProgress: -0.2))
+        controller.toggle()
+        controller.handlePinchGesture(PinchGestureEvent(phase: .changed, signedProgress: 0.8))
+        controller.handlePinchGesture(PinchGestureEvent(phase: .ended, signedProgress: 0.8))
+        #expect(!model.isVisible)
+        #expect(!model.isPinchInteracting)
+        #expect(model.pinchTransitionProgress == nil)
     }
 
     // MARK: 不抬手反向（捏合中途再张开 / 张开中途再捏合）
 
-    /// 不抬手「捏合 → 张开」：过零后视觉钳在展开态（不弹回起点再塌缩），
-    /// 终帧为张开且过半时保持展开。回归：冻结方向的旧映射在这里先闪烁、
+    /// 不抬手「张开 → 收拢」：过零后视觉钳在展开态（不弹回起点再塌缩），
+    /// 终帧为收拢且过半时保持展开。回归：冻结方向的旧映射在这里先闪烁、
     /// 并把终帧 +0.6 误判成「收起提交」把面板关掉。
-    @Test func pinchThenSpreadWithoutLiftStaysOpen() throws {
+    @Test func spreadThenPinchWithoutLiftStaysOpen() throws {
         let (controller, model, dir) = try makeController()
         defer { try? FileManager.default.removeItem(at: dir) }
         model.show()
         controller.handlePinchGesture(PinchGestureEvent(phase: .began, signedProgress: 0))
         controller.handlePinchGesture(PinchGestureEvent(phase: .changed, signedProgress: -0.6))
         #expect(abs((model.pinchTransitionProgress ?? 0) - 0.4) < 0.0001)
-        // 反向张开：过零附近视觉 ≈1 且继续张开钳在 1（旧实现塌回 0.8 → 闪烁）
+        // 反向收拢：过零附近视觉 ≈1 且继续收拢钳在 1（旧实现塌回 0.8 → 闪烁）
         controller.handlePinchGesture(PinchGestureEvent(phase: .changed, signedProgress: 0.2))
         #expect(abs((model.pinchTransitionProgress ?? 0) - 1) < 0.0001)
         controller.handlePinchGesture(PinchGestureEvent(phase: .changed, signedProgress: 0.6))
@@ -227,8 +279,8 @@ struct PinchCloseSessionTests {
         #expect(model.pinchTransitionProgress == nil)
     }
 
-    /// 不抬手「捏合 → 张开 → 再捏合并过半」：按终帧方向收起。
-    @Test func spreadBackThenPinchDeepCloses() throws {
+    /// 不抬手「张开 → 收拢 → 再张开并过半」：按终帧方向收起。
+    @Test func spreadThenPinchThenSpreadDeepCloses() throws {
         let (controller, model, dir) = try makeController()
         defer { try? FileManager.default.removeItem(at: dir) }
         model.show()
@@ -244,9 +296,9 @@ struct PinchCloseSessionTests {
         #expect(model.pinchTransitionProgress == nil)
     }
 
-    /// 展开会话中途捏回但未过半：手指回撤时面板跟着收缩（有符号进度是相对
-    /// 手势起点的绝对值，捏过头钳在收起态 0），终帧低于一半回退到会话起点（收起）。
-    @Test func openSessionPinchBackBelowHalfRevertsToHidden() throws {
+    /// 展开会话中途反向张开，终帧未过半：手指回撤时面板跟着收缩（有符号进度是相对
+    /// 手势起点的变化量，张开过零后钳在收起态 0），终帧低于一半回退到会话起点（收起）。
+    @Test func openSessionSpreadBackBelowHalfRevertsToHidden() throws {
         let (controller, model, dir) = try makeController()
         defer { try? FileManager.default.removeItem(at: dir) }
         #expect(!model.isVisible)
@@ -256,7 +308,7 @@ struct PinchCloseSessionTests {
         // 手指回撤（仍为正）：面板从 0.7 收缩到 0.2，连续无跳变
         controller.handlePinchGesture(PinchGestureEvent(phase: .changed, signedProgress: 0.2))
         #expect(abs((model.pinchTransitionProgress ?? 0) - 0.2) < 0.0001)
-        // 捏过头（过零为负）：钳在收起态 0
+        // 张开过零（进度为负）：钳在收起态 0
         controller.handlePinchGesture(PinchGestureEvent(phase: .changed, signedProgress: -0.4))
         #expect(model.pinchTransitionProgress == 0)
         controller.handlePinchGesture(PinchGestureEvent(phase: .ended, signedProgress: -0.4))

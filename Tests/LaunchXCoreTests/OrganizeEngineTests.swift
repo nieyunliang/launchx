@@ -81,6 +81,24 @@ struct SortEngineTests {
         #expect(layout.pages[0].items.map(\.appID) == ["apple1", "second", "third"])
     }
 
+    @Test func safariWebAppsSortWithThirdPartyApps() {
+        var layout = LayoutSnapshot()
+        var web = makeApp("web", bundleId: "com.apple.Safari.WebApp.123")
+        web.directoryAddedAt = Date(timeIntervalSince1970: 200)
+        var native = makeApp("native", bundleId: "com.other.native")
+        native.installedAt = Date(timeIntervalSince1970: 100)
+        var safari = makeApp("safari", bundleId: "com.apple.Safari")
+        safari.installedAt = Date(timeIntervalSince1970: 300)
+        register([native, safari, web], into: &layout)
+        layout.pages = [PageRecord(items: [.app(id: "native"), .app(id: "safari"), .app(id: "web")])]
+
+        SortEngine.apply(
+            &layout, key: .newestInstalled, ascending: false, scope: .allPages,
+            options: SortOptions(alsoSortFolderContents: false, folderPosition: .afterApps, appleAppsPosition: .afterApps)
+        )
+        #expect(layout.pages[0].items.map(\.appID) == ["web", "native", "safari"])
+    }
+
     @Test func folderPositionRule() {
         var layout = LayoutSnapshot()
         register([makeApp("a"), makeApp("b")], into: &layout)

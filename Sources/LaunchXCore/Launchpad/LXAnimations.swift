@@ -120,11 +120,17 @@ enum MotionPreference {
         return profile.contentScaleStart + (1 - profile.contentScaleStart) * clamped
     }
 
+    static let panelBounce = 0.12
+
     /// 面板展开/收起动画。
-    static func panelTransition(reduceMotion: Bool) -> Animation {
+    static func panelTransition(reduceMotion: Bool, initialVelocity: Double = 0) -> Animation {
         let profile = profile(reduceMotion: reduceMotion)
         if profile.usesSpringTransition {
-            return .spring(duration: profile.transitionDuration, bounce: 0.12)
+            if initialVelocity > 0 {
+                return .interpolatingSpring(duration: profile.transitionDuration, bounce: panelBounce,
+                                            initialVelocity: initialVelocity)
+            }
+            return .spring(duration: profile.transitionDuration, bounce: panelBounce)
         }
         return .easeOut(duration: profile.transitionDuration)
     }

@@ -578,6 +578,18 @@ struct SortSettingsMigrationTests {
         #expect(reloaded.state.layout.pages[0].items.compactMap(\.appID) == ["alpha", "bravo", "charlie"])
     }
 
+    @Test func systemIconDefaultsOnAndPreservesCustomTheme() throws {
+        #expect(AppSettings().useSystemAppIcon)
+        let legacy = Data(#"{"appIconTheme":"brand"}"#.utf8)
+        var settings = try JSONDecoder().decode(AppSettings.self, from: legacy)
+        #expect(settings.useSystemAppIcon)
+        settings.useSystemAppIcon = false
+        let saved = try JSONEncoder().encode(settings)
+        let restored = try JSONDecoder().decode(AppSettings.self, from: saved)
+        #expect(!restored.useSystemAppIcon)
+        #expect(restored.appIconTheme == .brand)
+    }
+
     @Test func defaultSettingsSortByCustom() throws {
         let settings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
         #expect(settings.activeSortKey == .custom)  // 默认自由摆放，拖拽立即可用

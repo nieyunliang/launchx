@@ -42,6 +42,7 @@ public enum AppCategory {
     /// 是否 Apple 官方应用（bundleId 前缀判断）。
     public static func isAppleApp(bundleId: String?) -> Bool {
         guard let bundleId else { return false }
-        return bundleId.hasPrefix("com.apple.")
+        // Safari 为用户添加的网站生成的应用也使用 Apple 前缀。
+        return bundleId.hasPrefix("com.apple.") && !bundleId.hasPrefix("com.apple.Safari.WebApp.")
     }
 }

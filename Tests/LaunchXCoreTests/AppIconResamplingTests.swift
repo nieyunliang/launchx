@@ -18,7 +18,6 @@ final class AppIconResamplingTests: XCTestCase {
 
     private func largestBitmapPixels(of image: NSImage) -> Int {
         image.representations
-            .compactMap { $0 as? NSBitmapImageRep }
             .map { max($0.pixelsWide, $0.pixelsHigh) }
             .max() ?? 0
     }
@@ -39,7 +38,44 @@ final class AppIconResamplingTests: XCTestCase {
             return XCTFail("染色图标生成失败")
         }
         XCTAssertEqual(tinted.size, source.size)
-        XCTAssertLessThanOrEqual(largestBitmapPixels(of: tinted), 261)
+        XCTAssertEqual(largestBitmapPixels(of: tinted), 256)
+    }
+
+    func testPreheatPublishesAllBatchesAndKeepsForegroundIcon() async throws {
+        let repo = AppIconRepository()
+        let path = try sampleIconPath()
+        let others = (0..<13).map { "/System/Applications/LaunchXFixture\($0).app" }
+        let task = repo.preheat(paths: [path] + others + others, mode: .whiteToRed)
+        let foreground = repo.icon(forPath: path)
+        await task.value
+        XCTAssertTrue(repo.icon(forPath: path) === foreground)
+        XCTAssertEqual(repo.cacheCounts.plain, 14)
+        XCTAssertEqual(repo.cacheCounts.tinted, 14)
+    }
+
+    func testPreheatFillsOnlyMissingColorModes() async throws {
+        let repo = AppIconRepository()
+        let path = try sampleIconPath()
+        await repo.preheat(paths: [path], mode: .original).value
+        let original = repo.icon(forPath: path)
+        XCTAssertEqual(repo.cacheCounts.tinted, 0)
+        await repo.preheat(paths: [path], mode: .whiteToRed).value
+        XCTAssertEqual(repo.cacheCounts.tinted, 1)
+        let red = try XCTUnwrap(repo.tintedIcon(forPath: path, mode: .whiteToRed))
+        await repo.preheat(paths: [path], mode: .redToWhite).value
+        await repo.preheat(paths: [path], mode: .whiteToRed).value
+        XCTAssertEqual(repo.cacheCounts.tinted, 2)
+        XCTAssertTrue(repo.icon(forPath: path) === original)
+        XCTAssertTrue(repo.tintedIcon(forPath: path, mode: .whiteToRed) === red)
+    }
+
+    func testInvalidationDiscardsQueuedPreheat() async throws {
+        let repo = AppIconRepository()
+        let task = repo.preheat(paths: [try sampleIconPath()], mode: .whiteToRed)
+        repo.invalidateCache()
+        await task.value
+        XCTAssertEqual(repo.cacheCounts.plain, 0)
+        XCTAssertEqual(repo.cacheCounts.tinted, 0)
     }
 
     func testLRUCacheEvictsLeastRecentlyUsedEntries() {

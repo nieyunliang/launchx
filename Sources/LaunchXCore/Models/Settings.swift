@@ -212,8 +212,6 @@ public struct AppSettings: Codable, Hashable, Sendable {
     public var gridDensity: GridDensity
     /// 玻璃材质。
     public var glassMaterial: GlassMaterial
-    /// 模糊壁纸（全屏模式）。
-    public var blurWallpaper: Bool
     /// 图标染色。
     public var iconColorMode: IconColorMode
     /// 隐藏应用名称。
@@ -222,6 +220,7 @@ public struct AppSettings: Codable, Hashable, Sendable {
     public var closeDelay: CloseDelay
     /// 显示位置。
     public var screenPosition: ScreenPosition
+    public var useSystemAppIcon: Bool
     /// 应用自身图标主题。
     public var appIconTheme: AppIconTheme
 
@@ -261,11 +260,11 @@ public struct AppSettings: Codable, Hashable, Sendable {
         browsingStyle = c.tolerant(BrowsingStyle.self, forKey: .browsingStyle, default: .paged)
         gridDensity = c.tolerant(GridDensity.self, forKey: .gridDensity, default: .default)
         glassMaterial = c.tolerant(GlassMaterial.self, forKey: .glassMaterial, default: .regular)
-        blurWallpaper = c.tolerant(Bool.self, forKey: .blurWallpaper, default: true)
         iconColorMode = c.tolerant(IconColorMode.self, forKey: .iconColorMode, default: .original)
         hideAppNames = c.tolerant(Bool.self, forKey: .hideAppNames, default: false)
         closeDelay = c.tolerant(CloseDelay.self, forKey: .closeDelay, default: .s1)
         screenPosition = c.tolerant(ScreenPosition.self, forKey: .screenPosition, default: .active)
+        useSystemAppIcon = c.tolerant(Bool.self, forKey: .useSystemAppIcon, default: true)
         appIconTheme = c.tolerant(AppIconTheme.self, forKey: .appIconTheme, default: .rocket)
         // 默认自由摆放：与拖拽整理（dragAllowed 要求 .custom）保持一致，首次安装即可直接拖动。
         activeSortKey = c.tolerant(SortKey.self, forKey: .activeSortKey, default: .custom)
@@ -287,11 +286,11 @@ public struct AppSettings: Codable, Hashable, Sendable {
         browsingStyle: BrowsingStyle = .paged,
         gridDensity: GridDensity = .default,
         glassMaterial: GlassMaterial = .regular,
-        blurWallpaper: Bool = true,
         iconColorMode: IconColorMode = .original,
         hideAppNames: Bool = false,
         closeDelay: CloseDelay = .s1,
         screenPosition: ScreenPosition = .active,
+        useSystemAppIcon: Bool = true,
         appIconTheme: AppIconTheme = .rocket,
         activeSortKey: SortKey = .custom,
         sortAscending: Bool = false,
@@ -310,11 +309,11 @@ public struct AppSettings: Codable, Hashable, Sendable {
         self.browsingStyle = browsingStyle
         self.gridDensity = gridDensity
         self.glassMaterial = glassMaterial
-        self.blurWallpaper = blurWallpaper
         self.iconColorMode = iconColorMode
         self.hideAppNames = hideAppNames
         self.closeDelay = closeDelay
         self.screenPosition = screenPosition
+        self.useSystemAppIcon = useSystemAppIcon
         self.appIconTheme = appIconTheme
         self.activeSortKey = activeSortKey
         self.sortAscending = sortAscending
@@ -337,11 +336,11 @@ public struct AppSettings: Codable, Hashable, Sendable {
         case browsingStyle
         case gridDensity
         case glassMaterial
-        case blurWallpaper
         case iconColorMode
         case hideAppNames
         case closeDelay
         case screenPosition
+        case useSystemAppIcon
         case appIconTheme
         case activeSortKey
         case sortAscending

@@ -29,7 +29,7 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         // 测试按领域拆分，用 scripts/test.sh <组> 只跑相关部分（见脚本说明）
-        // 布局 / 存储 / 索引 / 排序 / 整理 / 网格 / 本地化 / Dock / 图标 / 壁纸（纯逻辑）
+        // 布局 / 存储 / 索引 / 排序 / 整理 / 网格 / 本地化 / Dock / 图标（纯逻辑）
         .testTarget(
             name: "LaunchXCoreTests",
             dependencies: ["LaunchXCore", "LaunchXTestSupport"],

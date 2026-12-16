@@ -60,7 +60,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         setupStatusItem()
         refreshDockIconVisibility()
         observeAppearanceChanges()
-        launchpadController.preheatWallpaper()
 
         // 诊断：观察状态栏图标窗口是否在创建后被系统回收（0 高 → 正常，消失 → 被回收）
         for delay in [2.5, 10.0] {
@@ -436,9 +435,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         return url
     }
 
-    /// 应用图标主题（4 套 × 明暗）：程序自绘（技术方案约定不使用原版素材），
-    /// 与 resources/AppIcon.icns 同一套「深空底 + 瓦片网格」视觉语言（AppIconRenderer）。
+    private var hasCustomDockIcon = false
+
     private func refreshAppIcon() {
+        guard !store.state.settings.useSystemAppIcon else {
+            // 仅从自绘主题切回时清除覆盖，让 Dock 自行选择资源外观。
+            if hasCustomDockIcon {
+                NSApp.applicationIconImage = nil
+                hasCustomDockIcon = false
+            }
+            return
+        }
+        hasCustomDockIcon = true
         let theme = store.state.settings.appIconTheme
         let dark = LXColors.isDark
         NSApp.applicationIconImage = AppIconRenderer.appIcon(for: theme, dark: dark)

@@ -6,7 +6,7 @@ LaunchX 是面向 macOS 26 及更新版本的应用启动器。它保留了经�
 
 如果已有 `LaunchX.dmg`，打开磁盘映像，将 `LaunchX.app` 拖入「应用程序」，再打开 LaunchX。
 
-也可以从源码构建。需要 macOS 26 或更新版本，以及带有 Swift 6.4 工具链和 macOS SDK 的开发环境（以 [`Package.swift`](Package.swift) 为准）。在仓库根目录运行：
+也可以从源码构建。需要 macOS 26 或更新版本，以及包含 Swift 6.4、macOS SDK 和 actool 的完整 Xcode（以 [`Package.swift`](Package.swift) 为准）。在仓库根目录运行：
 
 ```sh
 ./scripts/build-app.sh
@@ -27,7 +27,6 @@ open dist/LaunchX.app
 | 权限 | 用途 |
 | --- | --- |
 | 辅助功能 | 可选。用于在四指捏合唤起 LaunchX 时抑制系统的同类手势，避免同时打开两个面板。没有兼容触控板时，可使用菜单栏或快捷键。 |
-| 屏幕录制 | 用于显示模糊壁纸背景。未授权时回退到毛玻璃背景，不影响启动应用。 |
 | 完全磁盘访问 | 用于扫描受保护目录中的卸载残留。未授权时仍可使用卸载器，但扫描结果可能不完整。 |
 
 布局、设置和应用来源保存在本机的 `~/Library/Application Support/LaunchX/store.json`。

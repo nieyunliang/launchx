@@ -1,6 +1,4 @@
 import AppKit
-import Metal
-import ScreenCaptureKit
 import SwiftUI
 
 /// 面板层抽出的横滑事件（与 NSEvent 解耦，便于路由与单测）。
@@ -458,157 +456,6 @@ final class AlwaysKeyPanel: NSPanel {
     }
 }
 
-/// 桌面壁纸捕获器：ScreenCaptureKit 截取壁纸层窗口图像（需屏幕录制权限，失败回退 nil）。
-///
-/// 壁纸窗口的位置随系统版本变化（本机 macOS 26 实测）：
-/// - layer = `kCGDesktopWindowLevel - 1`，owner 为 `WindowManager`（Ventura+）；
-/// - 旧系统 layer = `kCGDesktopWindowLevel`，owner 为 `Window Server`/`Finder`；
-/// - 枚举时不能用 `.excludeDesktopElements`（会把壁纸窗口整个从列表里剔除）。
-/// 旧的 `CGWindowListCreateImage` 截到的壁纸窗口是黑图（视频壁纸走新合成路径），
-/// 且该 API 已在 macOS 15 废弃，故改用 `SCScreenshotManager` 单窗口截图。
-enum WallpaperCapture {
-
-    /// 从窗口元数据中挑选覆盖目标屏的壁纸窗口（纯函数，便于单测）。
-    ///
-    /// - Parameters:
-    ///   - infos: `CGWindowListCopyWindowInfo` 返回的原始字典数组；
-    ///   - targetCGFrame: 目标屏在 CG 全局坐标（原点主屏左上、Y 向下）下的 frame。
-    /// - Returns: 壁纸窗口 ID；找不到返回 nil。
-    static func matchWallpaperWindow(infos: [[String: Any]], targetCGFrame: CGRect) -> CGWindowID? {
-        let desktopLevel = CGWindowLevelForKey(.desktopWindow)
-        var best: (id: CGWindowID, overlap: CGFloat)?
-
-        for info in infos {
-            guard let layer = info[kCGWindowLayer as String] as? Int,
-                  layer == desktopLevel - 1 || layer == desktopLevel else { continue }
-            guard let owner = info[kCGWindowOwnerName as String] as? String,
-                  owner == "WindowManager" || owner == "Window Server" || owner == "Finder" else { continue }
-            if let name = info[kCGWindowName as String] as? String, name == "Backstop" { continue }
-            guard let windowID = info[kCGWindowNumber as String] as? Int else { continue }
-            guard let bounds = info[kCGWindowBounds as String] as? [String: Any],
-                  let x = bounds["X"] as? CGFloat, let y = bounds["Y"] as? CGFloat,
-                  let width = bounds["Width"] as? CGFloat, let height = bounds["Height"] as? CGFloat else { continue }
-
-            let frame = CGRect(x: x, y: y, width: width, height: height)
-            let intersection = frame.intersection(targetCGFrame)
-            guard !intersection.isNull, intersection.width > 2, intersection.height > 2 else { continue }
-            let overlap = intersection.width * intersection.height
-            if overlap > (best?.overlap ?? 0) {
-                best = (CGWindowID(windowID), overlap)
-            }
-        }
-        return best?.id
-    }
-
-    /// NSScreen 的 AppKit 全局 frame → CG 全局坐标（Y 轴翻转，原点移到主屏左上）。
-    static func cgFrame(of screen: NSScreen) -> CGRect {
-        guard let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }) else {
-            return screen.frame
-        }
-        return CGRect(
-            x: screen.frame.minX,
-            y: primary.frame.maxY - screen.frame.maxY,
-            width: screen.frame.width,
-            height: screen.frame.height
-        )
-    }
-
-    /// 壁纸捕获结果。
-    ///
-    /// 区分「环境不满足」与「内部渲染失败」，避免把 CIContext 之类的内部故障
-    /// 误报成「没有屏幕录制权限」；两种失败都静默回退毛玻璃背景，不中断启动台。
-    enum Outcome {
-        case captured(NSImage)
-        /// 无 GUI 登录会话 / 无屏幕录制权限 / 找不到壁纸窗口。
-        case unavailable
-        /// 截图成功但预模糊失败（CIContext 不可用等）。
-        case renderFailed
-    }
-
-    /// 是否需要/允许发起一次捕获（纯函数，便于单测）。
-    ///
-    /// - `blurWallpaper == false`：用户关闭了模糊壁纸，背景走毛玻璃，不截图也不模糊
-    ///   （既省一次全屏 Retina 捕获，也不必为一张不会显示的图申请屏幕录制权限）；
-    /// - 非控制台会话（SSH、无 GUI 登录）：WindowServer / Metal 不一定可用，直接跳过。
-    static func shouldAttemptCapture(blurWallpaper: Bool, isOnConsole: Bool) -> Bool {
-        blurWallpaper && isOnConsole
-    }
-
-    /// 当前进程是否运行在有控制台的 GUI 登录会话中。
-    ///
-    /// `CGSessionCopyCurrentDictionary` 在无 GUI 会话时可能返回 nil 或
-    /// `kCGSSessionOnConsoleKey == false`；字典缺失时按「是」处理，与旧行为一致。
-    static func isOnConsoleSession() -> Bool {
-        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
-        guard let onConsole = session["kCGSSessionOnConsoleKey"] as? Bool else { return true }
-        return onConsole
-    }
-
-    /// 截取指定屏的壁纸并预模糊（ScreenCaptureKit，需屏幕录制权限）。
-    ///
-    /// 模糊在捕获侧用 CoreImage 一次性完成，而非 SwiftUI `.blur`——
-    /// 实测 macOS 26 上 `.blur` 修饰符（任意半径）会破坏 NSHostingView
-    /// 内 ZStack 的合成层级：效果层盖住后续内容且同层图片不再渲染。
-    /// 标 @MainActor 以规避 NSScreen 跨隔离传递；截图与模糊在 GPU 侧完成，
-    /// await 挂起不阻塞主线程。
-    @MainActor static func captureWallpaper(for screen: NSScreen, blurRadius: CGFloat = 64) async -> Outcome {
-        guard shouldAttemptCapture(blurWallpaper: true, isOnConsole: isOnConsoleSession()) else {
-            return .unavailable
-        }
-        guard let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
-            as? [[String: Any]] else { return .unavailable }
-        guard let windowID = matchWallpaperWindow(infos: windowList, targetCGFrame: cgFrame(of: screen)) else {
-            return .unavailable
-        }
-        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
-              let window = content.windows.first(where: { $0.windowID == windowID }) else { return .unavailable }
-
-        let filter = SCContentFilter(desktopIndependentWindow: window)
-        let configuration = SCStreamConfiguration()
-        let scale = screen.backingScaleFactor
-        configuration.width = Int(screen.frame.width * scale)
-        configuration.height = Int(screen.frame.height * scale)
-        configuration.showsCursor = false
-        configuration.scalesToFit = true
-        configuration.queueDepth = 1
-
-        guard let image = try? await SCScreenshotManager.captureImage(
-            contentFilter: filter,
-            configuration: configuration
-        ) else { return .unavailable }
-
-        // createCGImage 会触发实际模糊渲染；即使主要由 GPU 执行，也可能同步等待
-        // 图像提交。移出 MainActor，避免全屏 Retina 图像处理卡住展开动画。
-        let radius = blurRadius * scale
-        let blurred = await Task.detached(priority: .userInitiated) {
-            preBlur(image, radius: radius)
-        }.value
-        guard let blurred else { return .renderFailed }
-        return .captured(NSImage(cgImage: blurred, size: screen.frame.size))
-    }
-
-    /// CoreImage 上下文。Metal 后端优先；无 GPU（远程/后台会话）时退回软件渲染。
-    /// 创建失败返回 nil，调用方降级为毛玻璃 —— `CIContext` 初始化在异常环境下可能
-    /// 抛 Swift 无法捕获的 ObjC 异常，因此不做「无条件静态初始化」。
-    private static let ciContext: CIContext? = {
-        if let device = MTLCreateSystemDefaultDevice() {
-            return CIContext(mtlDevice: device)
-        }
-        return CIContext(options: [.useSoftwareRenderer: true])
-    }()
-
-    /// CoreImage 高斯模糊：先 `clampedToExtent` 复制边缘像素，模糊后裁回原始尺寸，
-    /// 避免直接模糊产生的半透明边缘。
-    static func preBlur(_ image: CGImage, radius: CGFloat) -> CGImage? {
-        guard radius > 0, let ciContext, let blur = CIFilter(name: "CIGaussianBlur") else { return nil }
-        let source = CIImage(cgImage: image)
-        blur.setValue(source.clampedToExtent(), forKey: kCIInputImageKey)
-        blur.setValue(radius, forKey: kCIInputRadiusKey)
-        guard let output = blur.value(forKey: kCIOutputImageKey) as? CIImage else { return nil }
-        return ciContext.createCGImage(output, from: source.extent)
-    }
-}
-
 /// 显示/隐藏路由（纯函数，便于单测）。
 enum PresentationRouter {
     enum Intent: Equatable {
@@ -680,8 +527,7 @@ enum ScreenPick {
 
 /// Launchpad 全屏覆盖层窗口控制器。
 ///
-/// - borderless 全屏覆盖于目标屏幕，背景 = 壁纸捕获（可选模糊）+ GlassTint 叠色
-///   / 失败或关闭时退回 NSVisualEffectView 毛玻璃；
+/// - borderless 全屏覆盖于目标屏幕，背景 = NSVisualEffectView 半透明毛玻璃 + GlassTint 叠色；
 /// - 展开/收起为「整屏由大缩小淡入 / 由小放大淡出」（对齐系统 Launchpad）：窗口层不做
 ///   alpha 过渡，由 SwiftUI 根视图按 `isVisible` 驱动（中心对称，1.15 ↔ 1.0）；
 /// - 显示位置跟随设置（主屏 / 激活屏 / 鼠标屏 / Dock 屏）；
@@ -735,7 +581,8 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
     /// 会话中途可反向（不抬手捏合后再张开）：视觉由「起点 + 有符号进度」驱动、
     /// 落位只看终帧方向，不冻结会话起始方向。
     private var pinchStartVisible: Bool?
-    /// 捏合收尾窗口终点（单调时钟）：0 = 没有进行中的捏合。见 `isPinchClickWindowOpen`。
+    private var acceptsPinchChanges = false
+    /// 捏合收尾点击保护终点（单调时钟）：0 = 不保护。见 `isPinchClickWindowOpen`。
     private var pinchClickGuardUntil: TimeInterval = 0
     /// 捏合收尾后多久内的图标点击按「误触」处理。系统启动台整段抬完才提交，我们的
     /// 收尾手指也可能在落位动画期间滑到图标上——这段时间里的点击一律只收起面板。
@@ -761,15 +608,6 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
     private var globalClickMonitor: Any?
     private var activationObserver: NSObjectProtocol?
     private var screenChangeObserver: NSObjectProtocol?
-    /// 壁纸图片容器：捕获完成后只更新 `image`，不替换 `NSHostingView.rootView`。
-    /// 替换 rootView 会重建整棵视图，正在输入的搜索词、搜索框焦点、滚动位置
-    /// 与所有 @State 都会被重置（P2-12）。
-    private let wallpaperStore = LaunchpadWallpaperStore()
-    private var wallpaperTask: Task<Void, Never>?
-    /// 延迟到展开动画结束后的壁纸刷新；快速收起时取消，避免隐藏状态做无效捕获。
-    private var wallpaperRefreshWork: DispatchWorkItem?
-    /// 每会话只提示一次「屏幕录制未授权」（避免反复打开面板时刷屏）。
-    private var hasNotifiedWallpaperPermission = false
     /// 收起动画 + orderOut 延迟期间为 true（窗口此时仍然 isVisible）。
     private var isHiding = false
     /// 搜索框聚焦时的键盘本地监听（field editor 会吞掉面板 keyDown）。
@@ -809,8 +647,6 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         guard model.isVisible || panel?.isVisible == true else { return }
         resetPinchInteraction()
         closeWorkItem?.cancel()
-        wallpaperRefreshWork?.cancel()
-        wallpaperRefreshWork = nil
         cancelPageIdleSettle()
         pageGesture = InteractivePageGesture()  // 中断未完成的横滑手势
         gridFocus.clear()  // 收起后键盘焦点不跨会话保留
@@ -848,8 +684,7 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
     /// `installMonitors`：捏合会话期间传 false——会话中途的屏幕变化 / 失焦不应触发
     /// 自动收起，监听在会话落位到展开态时才装（与从展开态开始捏合的语义一致）。
     private func prepareForShowing(installMonitors: Bool = true) {
-        let screen = prepareWindow()
-        scheduleWallpaperRefresh(for: screen)
+        prepareWindow()
         closeWorkItem?.cancel()
         hideWorkItem?.cancel()
         isHiding = false
@@ -882,7 +717,7 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
 
     // MARK: - 捏合展开 / 收起（逐帧跟手）
 
-    /// 张开负责展开、捏合负责收起；已展开时继续张开 / 已收起时继续捏合不开启会话。
+    /// 收拢负责展开、张开负责收起；与当前可见性同方向的进度不开始跟手。
     /// 会话中途不抬手反向（捏合后再张开）由有符号进度自然接管：视觉 = 起点可见性
     /// + 有符号进度，方向在过零处连续翻转，不按起始方向冻结映射。
     /// 事件来源是原始触点识别器（TrackpadTouchMonitor）：滑动噪声在识别器层
@@ -894,12 +729,13 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
             if pinchStartVisible != nil {
                 settlePinchGesture(finalProgress: nil, cancelled: true, animated: false)
             }
+            acceptsPinchChanges = true
         case .changed:
+            guard acceptsPinchChanges else { return }
             if pinchStartVisible == nil {
                 guard event.signedProgress != 0 else { return }
                 let opening = event.signedProgress > 0
-                // 只约束会话起点：已展开时忽略继续张开、已收起时忽略继续捏合
-                // （收起淡出中的捏合同样放行收起，不得借机复活面板）。
+                // 只约束会话起点：展开时忽略继续收拢，收起时忽略继续张开。
                 guard opening != model.isVisible else { return }
                 beginPinchGesture()
             }
@@ -907,9 +743,12 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
                 startVisible: pinchStartVisible == true, signedProgress: event.signedProgress
             )
         case .ended:
+            acceptsPinchChanges = false
             guard pinchStartVisible != nil else { return }
-            settlePinchGesture(finalProgress: event.signedProgress, velocity: event.velocity, cancelled: false)
+            settlePinchGesture(finalProgress: event.signedProgress, velocity: event.velocity,
+                               settleVelocity: event.settleVelocity, cancelled: false)
         case .cancelled:
+            acceptsPinchChanges = false
             guard pinchStartVisible != nil else { return }
             settlePinchGesture(finalProgress: nil, cancelled: true)
         }
@@ -932,9 +771,9 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
 
     /// 会话内视觉过渡进度（0=收起，1=展开，与内容视图 transitionProgress 同口径）：
     /// 起点（会话开始时的可见性）+ 有符号进度，钳制到 0...1。有符号进度以零为中心
-    /// （张开为正、捏合为负），反向过零天然连续——不抬手「捏合后再张开」跟手不跳变。
+    /// （收拢为正、张开为负），反向过零天然连续——不抬手「捏合后再张开」跟手不跳变。
     /// 回归：冻结起始方向的旧映射在反向后先弹回起点端再反向滑（闪烁），且终帧为
-    /// 张开时也会误判成收起落位；更早的实现甚至把收起会话识别瞬间置 0（闪烁后关闭）。
+    /// 收拢时也会误判成收起落位；更早的实现甚至把收起会话识别瞬间置 0（闪烁后关闭）。
     nonisolated static func pinchVisualProgress(startVisible: Bool, signedProgress: Double) -> Double {
         let start: Double = startVisible ? 1 : 0
         return min(max(start + signedProgress, 0), 1)
@@ -944,8 +783,6 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         showTickGeneration += 1
         closeWorkItem?.cancel()
         hideWorkItem?.cancel()
-        wallpaperRefreshWork?.cancel()
-        wallpaperRefreshWork = nil
         removeAutoHideMonitors()
         pinchStartVisible = model.isVisible
         // 命中测试门（O9）：只在会话起止翻转，根视图不逐帧重算。
@@ -964,16 +801,37 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         panel?.ignoresMouseEvents = true
     }
 
+    /// SwiftUI 初速度以剩余行程为单位；不能用去尾后的提交进度替代屏上进度。
+    nonisolated static func pinchInitialVelocity(
+        current: Double?, targetVisible: Bool, velocity: Double, cancelled: Bool, reduceMotion: Bool
+    ) -> Double {
+        guard !cancelled, !reduceMotion, velocity.isFinite, let current,
+              current > 0, current < 1 else { return 0 }
+        // 在进度域比较，避免 1 - 0.98 的舍入误差越过边界。
+        guard targetVisible ? current < 0.98 : current > 0.02 else { return 0 }
+        let distance = (targetVisible ? 1.0 : 0.0) - current
+        return min(8, max(0, velocity / distance))
+    }
+
     /// 松手后从当前表现值继续弹簧落位，不重新播放完整动画。
-    /// |终帧进度| ≥ 0.5 或快甩（见 shouldCommitPinch）按终帧方向落位（张开 → 展开、
-    /// 捏合 → 收起）——会话中途反向后，终帧方向即用户最终意图；未过半且非快甩、
+    /// |终帧进度| ≥ 0.5 或快甩（见 shouldCommitPinch）按终帧方向落位（收拢 → 展开、
+    /// 张开 → 收起）——会话中途反向后，终帧方向即用户最终意图；未过半且非快甩、
     /// 往零点方向快甩、或系统取消，回退到会话起点的可见性。
-    private func settlePinchGesture(finalProgress: CGFloat?, velocity: CGFloat = 0, cancelled: Bool, animated: Bool = true) {
+    private func settlePinchGesture(
+        finalProgress: CGFloat?, velocity: CGFloat = 0, settleVelocity: CGFloat = 0,
+        cancelled: Bool, animated: Bool = true
+    ) {
         guard let startVisible = pinchStartVisible else { return }
         // 收尾窗口：落位后的一小段时间内，图标上的点击不启动应用（见 AppCell.handleTap）。
         pinchClickGuardUntil = GestureClock.now() + Self.pinchClickGuardDuration
         let commit = Self.shouldCommitPinch(progress: finalProgress ?? 0, velocity: velocity, cancelled: cancelled)
         let targetVisible = commit ? (finalProgress ?? 0) > 0 : startVisible
+        let reduced = reduceMotion
+        let initial = Self.pinchInitialVelocity(
+            current: model.pinchTransitionProgress, targetVisible: targetVisible,
+            velocity: settleVelocity, cancelled: cancelled, reduceMotion: reduced
+        )
+        TrackpadTouchMonitor.trace("PANEL-SETTLE mono=\(GestureClock.now()) start=\(startVisible) current=\(model.pinchTransitionProgress ?? -1) final=\(finalProgress ?? 0) v=\(velocity) cancelled=\(cancelled) commit=\(commit) target=\(targetVisible) initial=\(initial)")
         let update = {
             self.model.pinchTransitionProgress = nil
             if targetVisible {
@@ -983,7 +841,7 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
             }
         }
         if animated {
-            withAnimation(transitionAnimation, update)
+            withAnimation(MotionPreference.panelTransition(reduceMotion: reduced, initialVelocity: initial), update)
         } else {
             update()
         }
@@ -994,10 +852,7 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
             hideWorkItem?.cancel()
             panel?.ignoresMouseEvents = false
             installAutoHideMonitors()
-            scheduleWallpaperRefresh(for: targetScreen())
         } else {
-            wallpaperRefreshWork?.cancel()
-            wallpaperRefreshWork = nil
             gridFocus.clear()  // 与 hide() 一致：收起后键盘焦点不跨会话保留
             removeAutoHideMonitors()
             panel?.ignoresMouseEvents = true
@@ -1008,6 +863,7 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
 
     /// 快捷键、Esc 等非手势入口接管时，清掉实时进度但保留当前逻辑可见性。
     private func resetPinchInteraction() {
+        acceptsPinchChanges = false
         pinchStartVisible = nil
         model.pinchTransitionProgress = nil
         model.isPinchInteracting = false
@@ -1016,12 +872,13 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
 
     // MARK: - 窗口构建
 
+    @discardableResult
     private func prepareWindow() -> NSScreen {
         let screen = targetScreen()
         let frame = screen.frame
 
         if let panel {
-            // 屏幕变化时同步 frame；壁纸沿用缓存，刷新延后到展开动画结束。
+            // 屏幕变化时同步 frame。
             if panel.frame != frame { panel.setFrame(frame, display: true) }
             return screen
         }
@@ -1046,7 +903,6 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
 
         let content = LaunchpadContentView(
             model: model,
-            wallpaper: wallpaperStore,
             gridFocus: gridFocus
         )
         let hosting = NSHostingView(rootView: content)
@@ -1484,71 +1340,6 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         return screens.first { $0.frame == frame }
     }
 
-    /// 展开期间直接沿用已有缓存，把新截图和根视图更新延后到动画结束。
-    /// 快速展开→收起会取消本次刷新，不在隐藏面板中做无效捕获。
-    /// 冒烟/自动化模式：只验证窗口装配，不做壁纸截图（无 GUI 的自动化会话里
-    /// Metal/CoreImage 初始化可能抛 ObjC 异常，进程无法捕获）。
-    private var skipsWallpaperCapture: Bool {
-        ProcessInfo.processInfo.arguments.contains("-launchx-smoke")
-    }
-
-    private func scheduleWallpaperRefresh(for screen: NSScreen) {
-        wallpaperRefreshWork?.cancel()
-        // 关闭「模糊壁纸」：背景走毛玻璃，既不需要截图也不需要缓存
-        guard model.settings.blurWallpaper, !skipsWallpaperCapture else {
-            wallpaperTask?.cancel()
-            wallpaperTask = nil
-            wallpaperStore.image = nil
-            return
-        }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.model.isVisible else { return }
-            self.wallpaperRefreshWork = nil
-            self.refreshWallpaper(for: screen)
-        }
-        wallpaperRefreshWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.hideSettleDelay, execute: work)
-    }
-
-    /// 刷新壁纸：当前缓存继续显示，捕获完成后只更新图片容器（不重建根视图）。
-    ///
-    /// - 视频壁纸每次展开都会取到当前帧；
-    /// - 无屏幕录制权限 / 无 GUI 会话 / 渲染失败时静默回退毛玻璃，仅无权限时提示一次授权入口；
-    /// - 关闭「模糊壁纸」时清空缓存并跳过捕获（不截图、不模糊，也不申请权限）。
-    private func refreshWallpaper(for screen: NSScreen) {
-        guard model.settings.blurWallpaper, !skipsWallpaperCapture else {
-            wallpaperTask?.cancel()
-            wallpaperTask = nil
-            wallpaperStore.image = nil
-            return
-        }
-        wallpaperTask?.cancel()
-        wallpaperTask = Task { [weak self] in
-            let outcome = await WallpaperCapture.captureWallpaper(for: screen)
-            guard let self, !Task.isCancelled else { return }
-            switch outcome {
-            case .captured(let image):
-                // 只改图片：rootView 不动，搜索焦点与 @State 全部保留
-                self.wallpaperStore.image = image
-            case .unavailable, .renderFailed:
-                self.wallpaperStore.image = nil
-            }
-            // 面板实际展开时提示授权（预热/收起状态不打扰）；每会话一次
-            if case .unavailable = outcome, self.model.isVisible, self.model.settings.blurWallpaper,
-               !self.hasNotifiedWallpaperPermission {
-                self.hasNotifiedWallpaperPermission = true
-                ToastManager.shared.info("开启「屏幕录制」权限后可显示壁纸背景（系统设置 → 隐私与安全性 → 屏幕录制）")
-            }
-        }
-    }
-
-    /// 启动时预热一次壁纸捕获，首次展开即刻可用；关闭模糊壁纸时不预热。
-    public func preheatWallpaper() {
-        guard model.settings.blurWallpaper, !skipsWallpaperCapture else { return }
-        guard wallpaperTask == nil, wallpaperStore.image == nil else { return }
-        refreshWallpaper(for: targetScreen())
-    }
-
     // MARK: - 失焦延时收起
 
     private func installAutoHideMonitors() {
@@ -1577,7 +1368,6 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
                 guard let self, self.model.isVisible else { return }
                 let screen = self.targetScreen()
                 self.panel?.setFrame(screen.frame, display: true)
-                self.refreshWallpaper(for: screen)
             }
         }
     }

@@ -1,0 +1,12 @@
+{
+  "groups": [
+    {
+      "layers": [
+        { "image-name": "Grid.svg", "name": "Grid", "glass": true }
+      ],
+      "shadow": { "kind": "neutral", "opacity": 0.45 },
+      "translucency": { "enabled": true, "value": 0.25 }
+    }
+  ],
+  "supported-platforms": { "squares": ["macOS"] }
+}

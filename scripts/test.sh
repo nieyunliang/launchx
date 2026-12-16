@@ -2,7 +2,7 @@
 # 按领域分组跑测试，只跑改动相关的部分。
 #
 #   scripts/test.sh                  除翻页性能外全部（约 3 秒，与 swift test 相同）
-#   scripts/test.sh core             布局 / 存储 / 索引 / 排序 / 整理 / 网格 / 本地化 / Dock / 图标 / 壁纸
+#   scripts/test.sh core             布局 / 存储 / 索引 / 排序 / 整理 / 网格 / 本地化 / Dock / 图标
 #   scripts/test.sh paging           翻页 / 手势 / 捏合逻辑（不开窗口）
 #   scripts/test.sh uninstall        卸载器 / 完全磁盘访问
 #   scripts/test.sh model            LaunchpadModel 行为 + 历次回归

@@ -93,9 +93,29 @@ public extension GlassMaterial {
     var material: NSVisualEffectView.Material? {
         switch self {
         case .off: nil
-        case .thin: .underWindowBackground
-        case .regular: .sidebar
+        case .thin: .popover
+        case .regular: .hudWindow
         case .thick: .fullScreenUI
+        }
+    }
+
+    /// 毛玻璃层自身透明度：降低系统材质的乳白雾感，让底部桌面与窗口更清晰地模糊透出。
+    var blurOpacity: Double {
+        switch self {
+        case .off: 0
+        case .thin: 0.52
+        case .regular: 0.68
+        case .thick: 0.88
+        }
+    }
+
+    /// 叠加暗化层透明度：极轻暗化以保持白色应用名称可读，不遮挡底部透出的模糊内容。
+    var scrimOpacity: Double {
+        switch self {
+        case .off: 0.45
+        case .thin: 0.04
+        case .regular: 0.06
+        case .thick: 0.12
         }
     }
 }

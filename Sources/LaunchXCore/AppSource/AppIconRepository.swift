@@ -43,39 +43,55 @@ public final class AppIconRepository {
         return image
     }
 
-    /// 后台预热图标缓存：启动 / 重扫后一次性把全部应用图标按显示像素尺寸重采样入缓存。
-    ///
-    /// 分页条带一次性物化全部页、scroll 模式滚动跨页时集中物化新 cell——
-    /// 这些时机遇到缓存 miss 会在主线程同步做 `NSWorkspace` 查询 + 256px 位图
-    /// 重采样（每个 1-2ms，几十个图标就是一次明显的掉帧），预热后网格渲染全部命中。
-    /// 系统图标查询（NSWorkspace 主线程 API）批量进行；重采样与染色是纯 CG /
-    /// 像素操作，放后台队列，完成后回主线程一次性写入缓存。
-    public func preheat(paths: [String], mode: IconColorMode) {
-        let missing = paths.filter { cache.value(for: $0) == nil }
-        guard !missing.isEmpty else { return }
-        Task.detached(priority: .utility) { [weak self] in
-            let sources: [(String, NSImage)] = await MainActor.run {
-                missing.map { ($0, NSWorkspace.shared.icon(forFile: $0)) }
-            }
-            let resampled: [(String, NSImage)] = sources.map { path, image in
-                (path, Self.resampledIcon(from: image))
-            }
-            var tinted: [String: NSImage] = [:]
-            if let tintTarget = mode.tintTarget {
-                let color = Self.nsColor(for: tintTarget)
-                for (path, image) in resampled {
-                    if let tintedIcon = Self.monochromeTint(source: image, color: color) {
-                        tinted["\(path)|\(mode.rawValue)"] = tintedIcon
+    private enum PreheatSource {
+        case load(NSImage)
+        case tintOnly(CGImage, NSSize)
+    }
+
+    /// 按展示优先级分批查询系统图标，后台重采样后立即发布该批，不等整仓完成。
+    @discardableResult
+    public func preheat(paths: [String], mode: IconColorMode) -> Task<Void, Never> {
+        let revision = iconRevision
+        var seen = Set<String>()
+        let work = paths.filter { seen.insert($0).inserted }.prefix(Self.cacheCapacity)
+        let color = mode.tintTarget.map { Self.nsColor(for: $0).cgColor }
+        return Task.detached(priority: .utility) { [weak self] in
+            let batchSize = 12
+            for start in stride(from: 0, to: work.count, by: batchSize) {
+                guard !Task.isCancelled else { return }
+                let batch = work[start...].prefix(batchSize)
+                let sources: [(String, PreheatSource)]? = await MainActor.run {
+                    guard let self, self.iconRevision == revision else { return nil }
+                    return batch.compactMap { path in
+                        guard let image = self.cache.value(for: path) else {
+                            return (path, .load(NSWorkspace.shared.icon(forFile: path)))
+                        }
+                        // 只传不可变位图，避免后台与前台同时访问缓存的 NSImage。
+                        guard color != nil, self.tintedCache.value(for: "\(path)|\(mode.rawValue)") == nil,
+                              let bitmap = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+                        return (path, .tintOnly(bitmap, image.size))
                     }
                 }
-            }
-            await MainActor.run {
-                guard let self else { return }
-                for (path, image) in resampled {
-                    self.cache.insert(image, for: path)
+                guard let sources else { return }
+                let results = sources.map { path, source -> (String, NSImage?, NSImage?) in
+                    switch source {
+                    case .load(let source):
+                        let image = Self.resampledIcon(from: source)
+                        let tinted = color.flatMap { Self.monochromeTint(source: image, color: $0) }
+                        return (path, image, tinted)
+                    case .tintOnly(let bitmap, let size):
+                        let tinted = color.flatMap { Self.monochromeTint(bitmap: bitmap, size: size, color: $0) }
+                        return (path, nil, tinted)
+                    }
                 }
-                for (key, image) in tinted {
-                    self.tintedCache.insert(image, for: key)
+                await MainActor.run {
+                    // 重扫或切换主题可能在重采样期间清空缓存。
+                    guard let self, self.iconRevision == revision else { return }
+                    for (path, image, tinted) in results {
+                        if let image, self.cache.value(for: path) == nil { self.cache.insert(image, for: path) }
+                        let key = "\(path)|\(mode.rawValue)"
+                        if let tinted, self.tintedCache.value(for: key) == nil { self.tintedCache.insert(tinted, for: key) }
+                    }
                 }
             }
         }
@@ -186,11 +202,16 @@ public final class AppIconRepository {
     /// 把图像压成单色剪影：亮度 → alpha 生成白色蒙版，再以指定色填充。
     /// 像素按 pixelScale 输出（Retina 不发糊），NSImage 点尺寸保持 source 一致。
     nonisolated public static func monochromeTint(source: NSImage, color: NSColor) -> NSImage? {
-        let size = source.size
-        guard size.width > 0, size.height > 0,
-              let tiff = source.tiffRepresentation,
-              let cgSource = CGImageSourceCreateWithData(tiff as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(cgSource, 0, nil) else { return nil }
+        monochromeTint(source: source, color: color.cgColor)
+    }
+
+    nonisolated private static func monochromeTint(source: NSImage, color: CGColor) -> NSImage? {
+        guard let bitmap = source.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        return monochromeTint(bitmap: bitmap, size: source.size, color: color)
+    }
+
+    nonisolated private static func monochromeTint(bitmap: CGImage, size: NSSize, color: CGColor) -> NSImage? {
+        guard size.width > 0, size.height > 0 else { return nil }
 
         let width = max(Int((size.width * pixelScale).rounded()), 1)
         let height = max(Int((size.height * pixelScale).rounded()), 1)
@@ -202,10 +223,11 @@ public final class AppIconRepository {
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
               ) else { return nil }
 
-        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let rect = CGRect(x: 0, y: 0, width: width, height: height)
+        context.draw(bitmap, in: rect)
         guard let buffer = context.data else { return nil }
 
-        // 白色蒙版：alpha = 原 alpha ×（0.25 + 0.75×亮度），暗色像素变透明
+        // 黑色蒙版：alpha = 原 alpha ×（0.25 + 0.75×亮度），暗色像素变透明
         let pixelCount = width * height
         let ptr = buffer.bindMemory(to: UInt8.self, capacity: pixelCount * 4)
         for i in 0..<pixelCount {
@@ -216,31 +238,18 @@ public final class AppIconRepository {
             let a = Double(ptr[offset + 3]) / 255.0
             let luminance = 0.299 * r + 0.587 * g + 0.114 * b
             let alpha = a * (0.25 + 0.75 * luminance)
-            ptr[offset] = 255
-            ptr[offset + 1] = 255
-            ptr[offset + 2] = 255
+            ptr[offset] = 0
+            ptr[offset + 1] = 0
+            ptr[offset + 2] = 0
             ptr[offset + 3] = UInt8(max(0, min(1, alpha)) * 255.0)
         }
 
-        guard let maskCG = context.makeImage() else { return nil }
-        let maskImage = NSImage(cgImage: maskCG, size: size)
-
-        // 目标色填充 + 蒙版 destinationIn
-        let tinted = NSImage(size: size)
-        tinted.lockFocus()
-        let rect = CGRect(origin: .zero, size: size)
-        color.set()
-        rect.fill()
-        maskImage.draw(
-            in: rect,
-            from: .zero,
-            operation: .destinationIn,
-            fraction: 1,
-            respectFlipped: false,
-            hints: nil
-        )
-        tinted.unlockFocus()
-        return tinted
+        // 在同一位图上用目标色覆盖蒙版，保留其 alpha。
+        context.setBlendMode(.sourceIn)
+        context.setFillColor(color)
+        context.fill(rect)
+        guard let output = context.makeImage() else { return nil }
+        return NSImage(cgImage: output, size: size)
     }
 }
 

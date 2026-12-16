@@ -2,21 +2,13 @@ import AppKit
 import Observation
 import SwiftUI
 
-/// 壁纸图片容器。
-///
-/// 壁纸是唯一会随每次展开变化的内容。之前控制器在截图返回后直接替换
-/// `NSHostingView.rootView`，等于销毁并重建整棵视图树：正在输入的搜索词、
-/// 搜索框焦点、滚动位置与所有 @State 都会丢（P2-12）。把它抽成独立的
-/// @Observable 后，刷新只改 `image`，视图树与交互状态不变。
+#if LAUNCHX_PINCH_PERF
+/// 仅供定向性能构建使用；不发布观察通知，避免探针自己使视图失效。
 @MainActor
-@Observable
-public final class LaunchpadWallpaperStore {
-    public var image: NSImage?
-
-    public init(image: NSImage? = nil) {
-        self.image = image
-    }
+enum PinchBodyProbe {
+    static var counts = (root: 0, transition: 0, grid: 0)
 }
+#endif
 
 /// 网格键盘焦点（P3-4）。
 ///
@@ -127,7 +119,6 @@ public struct LaunchpadContentView: View {
     // .environment(model) 只注入给子视图，根视图自身取值会因环境缺失直接崩溃
     // （Fatal error: No Observable object of type LaunchpadModel found）。
     let model: LaunchpadModel
-    let wallpaper: LaunchpadWallpaperStore
     /// 网格键盘焦点（P3-4）：与控制器共享，方向键/Tab/Return 由面板层驱动。
     let gridFocus: GridKeyboardFocus
 
@@ -139,19 +130,19 @@ public struct LaunchpadContentView: View {
     @FocusState private var searchFocused: Bool
     /// 系统「减弱动态效果」；开启时去掉内容缩放与弹簧（P3-3）。
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
 
     public init(
         model: LaunchpadModel,
-        wallpaper: LaunchpadWallpaperStore,
         gridFocus: GridKeyboardFocus
     ) {
         self.model = model
-        self.wallpaper = wallpaper
         self.gridFocus = gridFocus
     }
 
     public var body: some View {
+        #if LAUNCHX_PINCH_PERF
+        let _ = PinchBodyProbe.counts.root += 1
+        #endif
         // 根视图不读逐帧跟手进度（O9）：读 pinchTransitionProgress 会把根 body
         // 登记为它的依赖，跟手期间（最高 125Hz）每帧重算整棵视图树（GeometryReader、
         // 多个 onChange/onPreferenceChange 等）。逐帧重算范围限定在
@@ -175,28 +166,22 @@ public struct LaunchpadContentView: View {
         }
     }
 
-    // MARK: 背景：壁纸（捕获侧 CoreImage 预模糊）+ GlassTint / 毛玻璃回退
+    // MARK: 背景：半透明毛玻璃（NSVisualEffectView）+ GlassTint
+    // 不再截取桌面壁纸：截图异步返回后在毛玻璃与壁纸图之间切换会造成背景闪烁。
     // 注意：不可在此用 SwiftUI .blur —— macOS 26 实测该修饰符（任意半径）会破坏
     // NSHostingView 内 ZStack 的合成层级（效果层盖住内容、同层图片不渲染）。
 
     @ViewBuilder private var background: some View {
         ZStack {
-            if model.settings.blurWallpaper, let wallpaperImage = wallpaper.image {
-                Image(nsImage: wallpaperImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .clipped()
-                // 暗化叠层：壁纸路径重暗化、不加白 tint（保住壁纸饱和度，
-                // 对齐原版观感：壁纸色彩清晰可辨、白字可读）
-                Color.black.opacity(0.28)
-            } else if let material = model.settings.glassMaterial.material {
-                // 仅在无壁纸时启用全屏实时毛玻璃；壁纸已预模糊，无需叠加两套模糊。
-                VisualEffectBlur(material: material)
-                Color.black.opacity(0.18)
-                LXColors.glassTint(colorScheme == .dark)
+            if let material = model.settings.glassMaterial.material {
+                VisualEffectBlur(
+                    material: material,
+                    alpha: model.settings.glassMaterial.blurOpacity
+                )
+                Color.black.opacity(model.settings.glassMaterial.scrimOpacity)
             } else {
                 // 材质「关闭」：不创建 NSVisualEffectView（纯色叠层，与「薄」有可见区别）
-                Color.black.opacity(0.62)
+                Color.black.opacity(model.settings.glassMaterial.scrimOpacity)
             }
         }
         .ignoresSafeArea()
@@ -567,6 +552,9 @@ struct PageGridView: View {
     var focusedSlot: Int? = nil
 
     var body: some View {
+        #if LAUNCHX_PINCH_PERF
+        let _ = PinchBodyProbe.counts.grid += 1
+        #endif
         Group {
             if pageIndex < model.layout.pages.count {
                 // 固定行列网格（行优先切行，与 LazyVGrid 排布一致）：每页 ≤capacity 格
@@ -911,6 +899,9 @@ struct PanelTransitionContainer<Background: View, Content: View>: View {
     }
 
     var body: some View {
+        #if LAUNCHX_PINCH_PERF
+        let _ = PinchBodyProbe.counts.transition += 1
+        #endif
         ZStack {
             background
                 .opacity(transitionProgress)
@@ -1023,16 +1014,19 @@ extension EnvironmentValues {
 
 struct VisualEffectBlur: NSViewRepresentable {
     let material: NSVisualEffectView.Material
+    var alpha: Double = 1
 
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
         view.material = material
         view.blendingMode = .behindWindow
         view.state = .active
+        view.alphaValue = alpha
         return view
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
         nsView.material = material
+        nsView.alphaValue = alpha
     }
 }

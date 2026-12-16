@@ -193,18 +193,18 @@ struct InterfaceSettingsTab: View {
                     ForEach(IconColorMode.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
                 Toggle("隐藏应用名称", isOn: prefs.binding(\.hideAppNames))
-                Picker("应用图标主题", selection: prefs.binding(\.appIconTheme)) {
-                    ForEach(AppIconTheme.allCases, id: \.self) { Text($0.label).tag($0) }
+                Toggle("程序坞图标跟随系统外观", isOn: prefs.binding(\.useSystemAppIcon))
+                if !prefs.store.state.settings.useSystemAppIcon {
+                    Picker("自定义程序坞图标", selection: prefs.binding(\.appIconTheme)) {
+                        ForEach(AppIconTheme.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }
                 }
             }
 
             Section("玻璃材质") {
-                Toggle("模糊壁纸（全屏模式）", isOn: prefs.binding(\.blurWallpaper))
-                // 有壁纸背景时材质强度不起作用：禁用控件代替文字说明。
                 Picker("材质强度", selection: prefs.binding(\.glassMaterial)) {
                     ForEach(GlassMaterial.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
-                .disabled(prefs.store.state.settings.blurWallpaper && CGPreflightScreenCaptureAccess())
             }
 
             Section("显示位置与收起") {

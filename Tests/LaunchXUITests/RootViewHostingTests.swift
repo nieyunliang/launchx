@@ -66,7 +66,6 @@ struct RootViewHostingTests {
         let hosting = NSHostingView(
             rootView: LaunchpadContentView(
                 model: model,
-                wallpaper: LaunchpadWallpaperStore(),
                 gridFocus: GridKeyboardFocus()
             )
         )
@@ -149,7 +148,6 @@ struct RootViewHostingTests {
         let model = LaunchpadModel(store: store)
         let view = LaunchpadContentView(
             model: model,
-            wallpaper: LaunchpadWallpaperStore(),
             gridFocus: GridKeyboardFocus()
         )
 
@@ -313,16 +311,6 @@ struct Wave2InteractionRegressionTests {
         #expect(!PageSettleGuard.allowsNavigation(isSettlingPageDrag: false, pageDragOffset: 40))
     }
 
-    // MARK: P2-16 壁纸捕获兜底
-
-    @Test func wallpaperCaptureSkipsWhenDisabledOrOffConsole() {
-        // 只在「启用模糊壁纸」且「当前在控制台会话」时才截图
-        #expect(WallpaperCapture.shouldAttemptCapture(blurWallpaper: true, isOnConsole: true))
-        #expect(!WallpaperCapture.shouldAttemptCapture(blurWallpaper: false, isOnConsole: true))
-        #expect(!WallpaperCapture.shouldAttemptCapture(blurWallpaper: true, isOnConsole: false))
-        #expect(!WallpaperCapture.shouldAttemptCapture(blurWallpaper: false, isOnConsole: false))
-    }
-
     // MARK: P2-17 多屏 / Dock 屏换算
 
     @Test func cgToAppKitConversionFlipsY() {
@@ -360,20 +348,6 @@ struct Wave2InteractionRegressionTests {
             screenFrames: [primary],
             primaryFrame: primary
         ) == nil)
-    }
-
-    // MARK: P2-12 壁纸容器只换图，不重建视图
-
-    @Test func wallpaperStoreKeepsIdentityWhenImageChanges() {
-        let store = LaunchpadWallpaperStore()
-        let identity = ObjectIdentifier(store)
-        let view = NSHostingView(rootView: Text("wallpaper").environment(store))
-        store.image = NSImage(size: NSSize(width: 10, height: 10))
-        store.image = NSImage(size: NSSize(width: 20, height: 20))
-        // 容器对象身份不变 —— 控制器只改 image，NSHostingView 与视图树都不需要重建
-        #expect(ObjectIdentifier(store) == identity)
-        #expect(store.image != nil)
-        withExtendedLifetime(view) {}
     }
 }
 

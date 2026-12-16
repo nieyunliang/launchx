@@ -1,8 +1,7 @@
 import AppKit
 
-/// LaunchX 图标渲染器：程序坞图标与菜单栏模板图标共用
-/// macOS 液态玻璃（Liquid Glass）+ 雕塑感瓦片网格视觉语言，
-/// 与 resources/AppIcon.icns（scripts/icon_gen.swift 生成）同源。
+/// LaunchX 图标渲染器：程序坞自定义主题图标与菜单栏模板图标共用
+/// macOS 液态玻璃（Liquid Glass）+ 雕塑感瓦片网格视觉语言。
 enum AppIconRenderer {
 
     /// 分辨率无关的图标绘制：`NSImage(size:flipped:drawingHandler:)` 由 AppKit
@@ -316,7 +315,7 @@ enum AppIconRenderer {
         return path
     }
 
-    // MARK: - 渲染管线（512 逻辑坐标等比缩放，与 scripts/icon_gen.swift 同源）
+    // MARK: - 渲染管线（512 逻辑坐标等比缩放）
 
     private static func renderIcon(in ctx: CGContext, canvasSide s: CGFloat, spec: ThemeSpec) {
         ctx.setAllowsAntialiasing(true)

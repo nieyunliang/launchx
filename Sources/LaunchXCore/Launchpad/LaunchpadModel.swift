@@ -1164,10 +1164,23 @@ public final class LaunchpadModel {
                     self.store.applyActiveSort()
                 }
                 self.icons.invalidateCache()
-                // 后台预热整仓图标：网格渲染（首展 / 滚动跨页）全部命中缓存，
-                // 不再在主线程做突发性的同步重采样
+                // 首展会同时挂载相邻页。优先按实际布局预热，再补其余扫描结果。
+                let pages = self.layout.pages
+                let preferred = self.isVisible ? self.currentPage : self.settings.lastViewedPage
+                let center = min(max(preferred, 0), self.pageCount - 1)
+                let apps = self.layout.apps
+                var paths: [String] = []
+                for index in [center, center + 1, center - 1] where pages.indices.contains(index) {
+                    for item in pages[index].items {
+                        if let id = item.appID, let app = apps[id] {
+                            paths.append(app.path)
+                        } else if let folder = item.folder {
+                            paths += folder.appIDs.prefix(9).compactMap { apps[$0]?.path }
+                        }
+                    }
+                }
                 self.icons.preheat(
-                    paths: diagnostics.records.map(\.path),
+                    paths: paths + diagnostics.records.map(\.path),
                     mode: self.settings.iconColorMode
                 )
                 self.pruneSelection()

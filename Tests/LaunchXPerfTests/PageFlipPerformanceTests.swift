@@ -150,6 +150,103 @@ final class PageFlipPerformanceTests {
 
     // MARK: 基准
 
+    #if LAUNCHX_PINCH_PERF
+    /// 走生产扫描和异步预热，不直接填充仓库。延迟从扫描合并完成算起。
+    @Test func pinchStartupPreheatBenchmark() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for delay in [0, 50, 100, 200, 500] {
+            let store = LayoutStore(directory: dir.appendingPathComponent(String(delay)))
+            store.updateSources { sources in
+                sources = ["/System/Applications", "/Applications"].map {
+                    SourceConfig(path: $0, enabled: true, kind: .custom)
+                }
+            }
+            let icons = AppIconRepository()
+            let model = LaunchpadModel(store: store, icons: icons)
+            let start = CACurrentMediaTime()
+            model.rescan()
+            while model.isScanning && CACurrentMediaTime() - start < 15 {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            try #require(!model.isScanning && !model.layout.apps.isEmpty)
+            let scanned = CACurrentMediaTime()
+            if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+            model.show()
+            model.pageWidth = Self.windowSize.width
+            model.isPinchInteracting = true
+            model.pinchTransitionProgress = 0.05
+            let before = icons.cacheCounts.plain
+            let mount = CACurrentMediaTime()
+            let host = NSHostingView(rootView: LaunchpadContentView(model: model, gridFocus: GridKeyboardFocus()))
+            let window = makeWindow(width: Self.windowSize.width, height: Self.windowSize.height, hosting: host)
+            renderOnce(host)
+            let elapsed = (CACurrentMediaTime() - mount) * 1000
+            record("startup scan=\(Int((scanned - start) * 1000))ms wait=\(Int((mount - scanned) * 1000))ms"
+                   + " cached=\(before)/\(model.layout.apps.count) added=\(icons.cacheCounts.plain - before) mount=\(elapsed)ms")
+            window.orderOut(nil)
+            window.contentView = nil
+            try await Task.sleep(for: .milliseconds(500))
+        }
+    }
+
+    /// 只测视图层同步提交，不把输入节拍或 CPU 超预算次数当作显示器掉帧。
+    @Test func pinchRenderingBenchmark() throws {
+        let (paths, real) = collectAppPaths(Self.pageCount * Self.perPage)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        record("pinch: \(Self.windowSize), apps=\(paths.count), real=\(real)")
+        for cache in ["cold", "warm", "empty-again"] {
+            let icons = AppIconRepository()
+            if cache == "warm" { for path in paths { _ = icons.icon(forPath: path) } }
+            let (model, _) = makeModel(paths: paths, perPage: Self.perPage, icons: icons,
+                                       directory: dir.appendingPathComponent(cache))
+            model.pageWidth = Self.windowSize.width
+            model.isPinchInteracting = true
+            model.pinchTransitionProgress = 0.95
+            PinchBodyProbe.counts = (0, 0, 0)
+            let start = CACurrentMediaTime()
+            let host = NSHostingView(rootView: LaunchpadContentView(model: model, gridFocus: GridKeyboardFocus()))
+            let window = makeWindow(width: Self.windowSize.width, height: Self.windowSize.height, hosting: host)
+            defer { window.orderOut(nil); window.contentView = nil }
+            renderOnce(host)
+            record("\(cache) mount-to-flush: \((CACurrentMediaTime() - start) * 1000) ms"
+                   + " body=\(PinchBodyProbe.counts) icons=\(icons.cacheCounts.plain)")
+            #expect(PinchBodyProbe.counts.root > 0 && PinchBodyProbe.counts.grid > 0)
+            if cache == "empty-again" { continue }
+            spinRunLoop(0.5)
+            for (label, pinch, paging) in [("pinch", true, false), ("page", false, true), ("both", true, true)] {
+                model.pageDragOffset = 0
+                model.pinchTransitionProgress = pinch ? 0.95 : nil
+                model.isPinchInteracting = pinch
+                renderOnce(host)
+                spinRunLoop(0.2)
+                PinchBodyProbe.counts = (0, 0, 0)
+                var samples: [Double] = []
+                for i in 1...125 {
+                    let fraction = Double(i) / 125
+                    let elapsed = ms {
+                        if pinch { model.pinchTransitionProgress = 0.95 - 0.9 * fraction }
+                        if paging { model.pageDragOffset = -model.pageWidth * fraction }
+                        renderOnce(host)
+                    }
+                    samples.append(elapsed)
+                    if elapsed < 8 { spinRunLoop((8 - elapsed) / 1000) }
+                }
+                let counts = PinchBodyProbe.counts
+                record(Samples(samples).summary("\(cache) \(label)")
+                       + " >8ms=\(samples.filter { $0 > 8 }.count) body=\(counts)")
+                if pinch && !paging {
+                    // 允许偶发外部失效，但根和网格不应随进度逐帧重算。
+                    #expect(counts.transition >= samples.count / 2)
+                    #expect(counts.root < counts.transition && counts.grid < counts.transition)
+                }
+            }
+        }
+    }
+    #endif
+
     @Test func pageFlipPerformanceBenchmark() async throws {
         let appCount = Self.pageCount * Self.perPage
         let (paths, realCount) = collectAppPaths(appCount)
@@ -181,7 +278,6 @@ final class PageFlipPerformanceTests {
         let coldHosting = NSHostingView(
             rootView: LaunchpadContentView(
                 model: coldModel,
-                wallpaper: LaunchpadWallpaperStore(),
                 gridFocus: GridKeyboardFocus()
             )
         )
@@ -202,7 +298,6 @@ final class PageFlipPerformanceTests {
         let warmHosting = NSHostingView(
             rootView: LaunchpadContentView(
                 model: warmModel,
-                wallpaper: LaunchpadWallpaperStore(),
                 gridFocus: GridKeyboardFocus()
             )
         )
@@ -300,7 +395,6 @@ final class PageFlipPerformanceTests {
         let bigHosting = NSHostingView(
             rootView: LaunchpadContentView(
                 model: bigModel,
-                wallpaper: LaunchpadWallpaperStore(),
                 gridFocus: GridKeyboardFocus()
             )
         )
@@ -365,7 +459,7 @@ final class PageFlipPerformanceTests {
             model.pageWidth = Self.windowSize.width
             let hosting = NSHostingView(
                 rootView: LaunchpadContentView(
-                    model: model, wallpaper: LaunchpadWallpaperStore(), gridFocus: GridKeyboardFocus()
+                    model: model, gridFocus: GridKeyboardFocus()
                 )
             )
             let window = makeWindow(width: Self.windowSize.width, height: Self.windowSize.height, hosting: hosting)
@@ -413,7 +507,7 @@ final class PageFlipPerformanceTests {
         model.pageWidth = Self.windowSize.width
         let hosting = NSHostingView(
             rootView: LaunchpadContentView(
-                model: model, wallpaper: LaunchpadWallpaperStore(), gridFocus: GridKeyboardFocus()
+                model: model, gridFocus: GridKeyboardFocus()
             )
         )
         let window = makeWindow(width: Self.windowSize.width, height: Self.windowSize.height, hosting: hosting)
@@ -1096,7 +1190,6 @@ final class PageFlipPerformanceTests {
         _ = measure("R3 完整LaunchpadContentView") {
             LaunchpadContentView(
                 model: model,
-                wallpaper: LaunchpadWallpaperStore(),
                 gridFocus: GridKeyboardFocus()
             )
         }
@@ -1558,12 +1651,11 @@ final class PageFlipPerformanceTests {
             .write(toFile: "/tmp/launchx-pageflip-window.txt", atomically: true, encoding: .utf8)
     }
 
-    // MARK: 诊断 9：耗电探测 —— 三种状态的 CPU 时间消耗（runloop 静置各 8 秒）
+    // MARK: 诊断 9：耗电探测 —— 各状态的 CPU 时间消耗（runloop 静置各 8 秒）
 
     /// CPU 时间是能耗的直接代理（Apple Silicon 包功耗随 CPU 时间近似线性）。
     /// - 基线：runloop 空转（无窗口）；
     /// - 可见静置（玻璃材质）：NSVisualEffectView 实时毛玻璃的持续成本上界；
-    /// - 可见静置（壁纸）：真实默认配置（blurWallpaper=true，捕获侧预模糊静态图）；
     /// - 收起静置：orderOut 后（对齐真实 App hide 完成后的状态）。
     @Test func idleEnergyProbe() async throws {
         func cpuTime() -> Double {
@@ -1591,33 +1683,23 @@ final class PageFlipPerformanceTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let (model, _) = makeModel(paths: paths, perPage: Self.perPage, icons: repo, directory: dir)
 
-        let wallpaperStore = LaunchpadWallpaperStore()
         let hosting = NSHostingView(rootView: AnyView(
-            LaunchpadContentView(model: model, wallpaper: wallpaperStore, gridFocus: GridKeyboardFocus())
+            LaunchpadContentView(model: model, gridFocus: GridKeyboardFocus())
         ))
         let window = makeWindow(width: Self.windowSize.width, height: Self.windowSize.height, hosting: hosting)
         _ = ms { renderOnce(hosting) }
         spinRunLoop(0.3)
 
-        // 可见静置（默认玻璃材质路径，无壁纸 = 实时毛玻璃上界）
+        // 可见静置（默认玻璃材质 = 实时毛玻璃）
         let glassIdle = measureIdle(8)
-
-        // 可见静置（壁纸路径 = 真实默认配置：静态预模糊图）
-        let image = NSImage(size: NSSize(width: 600, height: 400))
-        image.lockFocus(); NSColor.systemBlue.setFill(); NSRect(x: 0, y: 0, width: 600, height: 400).fill(); image.unlockFocus()
-        wallpaperStore.image = image
-        _ = ms { renderOnce(hosting) }
-        spinRunLoop(0.3)
-        let wallpaperIdle = measureIdle(8)
-        wallpaperStore.image = nil
 
         // 收起静置（orderOut）
         window.orderOut(nil)
         spinRunLoop(0.3)
         let hiddenIdle = measureIdle(8)
 
-        record(String(format: "[idle] 8 秒静置 CPU 时间：基线(无窗口)=%.3fs  可见·玻璃=%.3fs  可见·壁纸=%.3fs  收起=%.3fs",
-                      baseline, glassIdle, wallpaperIdle, hiddenIdle))
+        record(String(format: "[idle] 8 秒静置 CPU 时间：基线(无窗口)=%.3fs  可见·玻璃=%.3fs  收起=%.3fs",
+                      baseline, glassIdle, hiddenIdle))
         try? reportLines.joined(separator: "\n")
             .write(toFile: "/tmp/launchx-pageflip-idle.txt", atomically: true, encoding: .utf8)
     }
